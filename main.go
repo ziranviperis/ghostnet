@@ -15,6 +15,7 @@ func (p Peer) Addr() string {
 }
 
 func main() {
+
 	ln, err := net.Listen("tcp", "127.0.0.1:9000")
 	if err != nil {
 		fmt.Println("Error starting server:", err)
@@ -29,5 +30,13 @@ func main() {
 		fmt.Println("Error accept connect:", err)
 		return
 	}
+	defer conn.Close()
+
 	fmt.Println("received connect:", conn.RemoteAddr())
+
+	_, err = conn.Write([]byte("Hello from server"))
+	if err != nil {
+		fmt.Println("Error writing to connection:", err)
+		return
+	}
 }
