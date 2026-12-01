@@ -1,4 +1,4 @@
-package main
+package protocol
 
 import (
 	"encoding/json"
@@ -11,7 +11,7 @@ type Message struct {
 	Body string `json:"body"`
 }
 
-func writeMessage(w io.Writer, msg Message) error {
+func WriteMessage(w io.Writer, msg Message) error {
 	data, err := json.Marshal(msg)
 	if err != nil {
 		return err

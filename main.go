@@ -9,18 +9,11 @@ import (
 	"log/slog"
 	"net"
 	"os"
+
+	"github.com/ziranviperis/ghostnet/internal/protocol"
 )
 
 const defaultAddr = "127.0.0.1:9000"
-
-type Peer struct {
-	Nick    string
-	TCPPort int
-}
-
-func (p Peer) Addr() string {
-	return fmt.Sprintf("127.0.0.1:%d", p.TCPPort)
-}
 
 func handleConn(conn net.Conn) {
 	defer conn.Close()
@@ -33,7 +26,7 @@ func handleConn(conn net.Conn) {
 		line, err := reader.ReadString('\n')
 
 		if line != "" {
-			var m Message
+			var m protocol.Message
 			if err := json.Unmarshal([]byte(line), &m); err != nil {
 				slog.Warn("failed to unmarshal message", "addr", conn.RemoteAddr(), "err", err)
 			} else {
@@ -90,17 +83,14 @@ func Dial() {
 	}
 	defer conn.Close()
 
-	if err := writeMessage(conn, Message{Type: "greeting", From: "client", Body: "Hello, server!"}); err != nil {
+	if err := protocol.WriteMessage(conn, protocol.Message{Type: "greeting", From: "client", Body: "Hello, server!"}); err != nil {
 		slog.Error("write failed", "addr", addr, "err", err)
 		return
 	}
 }
 
 func main() {
-
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{
-		Level: slog.LevelDebug,
-	})))
+	setupLogging()
 
 	if len(os.Args) < 2 {
 		fmt.Println("usage: ghostnet <listen|dial>")

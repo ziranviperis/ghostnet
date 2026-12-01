@@ -1,4 +1,4 @@
-package main
+package protocol
 
 import (
 	"bufio"
@@ -13,7 +13,7 @@ func TestWriteMessageFraming(t *testing.T) {
 	defer a.Close()
 	defer b.Close()
 
-	go writeMessage(a, Message{Type: "chat", From: "alice", Body: "hello"})
+	go WriteMessage(a, Message{Type: "chat", From: "alice", Body: "hello"})
 
 	reader := bufio.NewReader(b)
 	line, err := reader.ReadString('\n')
@@ -38,8 +38,8 @@ func TestTwoMessagesStaySeparate(t *testing.T) {
 	b.SetReadDeadline(time.Now().Add(2 * time.Second)) // ← 见下
 
 	go func() {
-		writeMessage(a, Message{Type: "chat", From: "alice", Body: "first"})
-		writeMessage(a, Message{Type: "chat", From: "alice", Body: "second"})
+		WriteMessage(a, Message{Type: "chat", From: "alice", Body: "first"})
+		WriteMessage(a, Message{Type: "chat", From: "alice", Body: "second"})
 	}()
 
 	reader := bufio.NewReader(b)
