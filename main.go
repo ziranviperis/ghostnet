@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bufio"
+	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
+	"strings"
 )
 
 const defaultAddr = "127.0.0.1:9000"
@@ -23,18 +27,23 @@ func handleConn(conn net.Conn) {
 
 	slog.Info("peer connected", "addr", conn.RemoteAddr())
 
-	buf := make([]byte, 1024)
-	n, err := conn.Read(buf)
-	if err != nil {
-		slog.Warn("read failed", "addr", conn.RemoteAddr(), "err", err)
-		return // ← 只退出这条连接
-	}
-	slog.Info("received data", "addr", conn.RemoteAddr(), "data", string(buf[:n]))
+	reader := bufio.NewReader(conn)
+	for {
 
-	_, err = conn.Write([]byte("Hello from server"))
-	if err != nil {
-		slog.Error("write failed", "addr", conn.RemoteAddr(), "err", err)
-		return
+		line, err := reader.ReadString('\n')
+
+		if line != "" {
+			slog.Info("received", "addr", conn.RemoteAddr(), "msg", strings.TrimSpace(line))
+		}
+
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				slog.Info("client disconnected", "addr", conn.RemoteAddr())
+			} else {
+				slog.Warn("read failed", "addr", conn.RemoteAddr(), "err", err)
+			}
+			return
+		}
 	}
 }
 
@@ -71,21 +80,17 @@ func Dial() {
 	}
 	defer conn.Close()
 
-	_, err = conn.Write([]byte("Hello from client"))
+	_, err = conn.Write([]byte("the first\n"))
 	if err != nil {
 		slog.Error("write failed", "addr", addr, "err", err)
 		return
 	}
-
-	buf := make([]byte, 1024)
-	n, err := conn.Read(buf)
+	_, err = conn.Write([]byte("the second\n"))
 	if err != nil {
-		slog.Error("read failed", "addr", addr, "err", err)
+		slog.Error("write failed", "addr", addr, "err", err)
 		return
 	}
-	slog.Info("received data", "addr", conn.RemoteAddr(), "data", string(buf[:n]))
-
-	_, err = conn.Write([]byte("Hello from server"))
+	_, err = conn.Write([]byte("the third\n"))
 	if err != nil {
 		slog.Error("write failed", "addr", addr, "err", err)
 		return
