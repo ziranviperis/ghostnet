@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strconv"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -85,8 +86,8 @@ type daemonConfig struct {
 // runDaemon 启动发现层、TCP 监听与命令行交互，阻塞直到 ctx 被取消或任一层出错。
 //
 // 收尾顺序：ctx 取消后先停监听（不再接新连接、关闭已建立的连接），再等发现层
-// 把 socket 关干净，最后返回。REPL 的 stdin 读无法取消，是这里唯一不等待的
-// goroutine——它随进程结束一起消失。
+// 把 socket 关干净，最后等全屏界面恢复完终端状态才返回。REPL 的 stdin 读无法
+// 取消，是这里唯一不等待的 goroutine——它随进程结束一起消失。
 func runDaemon(ctx context.Context, cfg daemonConfig) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -106,14 +107,17 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 	slog.Info("ui ready", "headless", headless, "forced", cfg.headless)
 
 	var srv *server
+	var uiDone <-chan struct{}
 	if headless {
 		r := &repl{store: store, me: cfg.id, quit: cancel}
 		srv = newServer(ln, r.onMessage)
 		go r.watchPeers(ctx)
 		go r.run()
+		// 行式界面没有接管终端，也就没有需要收尾的终端状态，
+		// uiDone 保持 nil，收尾时跳过等待。
 	} else {
 		srv = newServer(ln, nil)
-		startTUI(ctx, cancel, cfg, store, srv)
+		uiDone = startTUI(ctx, cancel, cfg, store, srv)
 	}
 
 	slog.Info("daemon starting",
@@ -158,14 +162,34 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 		runErr = fmt.Errorf("beacon: %w", err)
 	}
 
+	// 等全屏界面把终端还回来再返回。它退出时要离开备用屏、并把 termios 从
+	// raw 模式恢复；main 一返回进程就消失，来不及的部分会把终端留在 raw 模式
+	// （回车不出新行、输入不回显）。
+	//
+	// ctx 已经在上面每个分支里取消过，界面的 watcher 必定会调用 prog.Quit()，
+	// 所以这里等得到；超时只是兜底，宁可带着坏终端退出也不能卡死在收尾上。
+	if uiDone != nil {
+		select {
+		case <-uiDone:
+		case <-time.After(uiShutdownTimeout):
+			slog.Warn("tui did not exit in time, terminal state may be left dirty")
+		}
+	}
+
 	return runErr
 }
+
+// uiShutdownTimeout 是收尾时等待全屏界面退出（含终端恢复）的上限。
+const uiShutdownTimeout = 5 * time.Second
 
 // inboxSize 是入站消息在交给界面之前的缓冲区长度。
 const inboxSize = 64
 
-// startTUI 启动全屏界面。它在后台运行；界面退出即视为请求整体停止。
-func startTUI(ctx context.Context, cancel context.CancelFunc, cfg daemonConfig, store *peer.Store, srv *server) {
+// startTUI 启动全屏界面。它在后台运行，界面退出即视为请求整体停止。
+//
+// 返回的通道在界面完全退出、终端状态恢复之后关闭。调用方必须等到它关闭才能
+// 返回——进程一旦结束，界面没做完的终端恢复就再也没有机会执行了。
+func startTUI(ctx context.Context, cancel context.CancelFunc, cfg daemonConfig, store *peer.Store, srv *server) <-chan struct{} {
 	// 全屏界面独占终端，日志必须先离开 stderr：一行日志就足以让输入行错位。
 	restore := redirectLogsToConfigFile()
 
@@ -189,20 +213,29 @@ func startTUI(ctx context.Context, cancel context.CancelFunc, cfg daemonConfig, 
 	})
 	prog := tea.NewProgram(model, tea.WithAltScreen())
 
+	done := make(chan struct{})
+
 	go func() {
 		<-ctx.Done()
 		prog.Quit()
 	}()
 
 	go func() {
+		// 无论界面是正常退出还是报错，都要让等待方知道终端已经交还。
+		defer close(done)
+
 		_, err := prog.Run()
-		// 界面已退出，把日志还给 stderr，避免继续往已关闭的文件里写。
-		restore()
+		// 错误要在 restore 之前记：restore 之后日志回到 stderr，而那一刻
+		// 终端往往还在备用屏里，这条错误既看不到、也留不进日志文件。
 		if err != nil {
 			slog.Error("tui exited", "err", err)
 		}
+		// 界面已退出，把日志还给 stderr，避免继续往已关闭的文件里写。
+		restore()
 		cancel()
 	}()
+
+	return done
 }
 
 // redirectLogsToConfigFile 把日志改写到配置目录下的文件，返回还原函数。

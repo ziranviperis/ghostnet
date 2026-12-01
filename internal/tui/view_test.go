@@ -95,7 +95,7 @@ func TestViewShowsNodesAndStatus(t *testing.T) {
 	)
 
 	out := m.View()
-	for _, want := range []string{"GHOSTNET", "LISTENING", "NODES", "alpha", "beta", "ONLINE", "▌"} {
+	for _, want := range []string{"GHOSTNET", "CONNECTED", "NODES", "alpha", "beta", "ONLINE", "▌"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("View() 里找不到 %q", want)
 		}

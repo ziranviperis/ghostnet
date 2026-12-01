@@ -11,24 +11,24 @@ import (
 	"github.com/ziranviperis/ghostnet/internal/identity"
 )
 
-// 配色：深底 + 克制的紫。大面积只允许出现在顶栏和输入条两处，其余靠文字层级
-// 和极细的分隔线做区分——堆满彩色块会把终端界面做成管理面板。
+// 配色：深底 + 克制的紫。大面积着色只允许出现在顶栏一处，其余靠文字层级
+// 和极细的分隔线做区分。
 var (
-	colText     = lipgloss.Color("#E8E6F0")
-	colDim      = lipgloss.Color("#8E89A8")
-	colFaint    = lipgloss.Color("#5A5570")
-	colPurple   = lipgloss.Color("#8B7CF6")
+	colText     = lipgloss.Color("#EDEAF7")
+	colDim      = lipgloss.Color("#8B8799")
+	colFaint    = lipgloss.Color("#5D5970")
+	colPurple   = lipgloss.Color("#9B8BFF")
 	colLavender = lipgloss.Color("#B4A9F5")
-	colBar      = lipgloss.Color("#2A2350")
-	colPanel    = lipgloss.Color("#171430")
-	colCard     = lipgloss.Color("#221C3D")
-	colGreen    = lipgloss.Color("#3DD68C")
+	colBar      = lipgloss.Color("#6C5CE7")
+	colPill     = lipgloss.Color("#1FA257")
+	colPanel    = lipgloss.Color("#12101D")
+	colCard     = lipgloss.Color("#1B1730")
+	colGreen    = lipgloss.Color("#5DE39A")
 	colRed      = lipgloss.Color("#F2637B")
-	colRule     = lipgloss.Color("#2E2947")
+	colRule     = lipgloss.Color("#221E37")
 )
 
 var (
-	styleText     = lipgloss.NewStyle().Foreground(colText)
 	styleDim      = lipgloss.NewStyle().Foreground(colDim)
 	styleFaint    = lipgloss.NewStyle().Foreground(colFaint)
 	stylePurple   = lipgloss.NewStyle().Foreground(colPurple)
@@ -57,9 +57,9 @@ type seg struct {
 
 // vline 是一行待渲染内容。
 //
-// 只有一种样式时用 text/style；需要"时间淡、发送者有色"这种分段着色时用 segs。
-// 宽度一律在渲染时补齐，这样背景色能覆盖到整行，不会因为"先补空格再套样式"的
-// 顺序问题留下断层。
+// 只有一种样式时用 text/style；需要"名字紫、时间灰"这种分段着色时用 segs。
+// 宽度一律在渲染时补齐，这样背景色能覆盖到整行，不会因为"先补空格再套样式"
+// 的顺序问题留下断层。
 type vline struct {
 	text  string
 	style lipgloss.Style
@@ -78,7 +78,7 @@ func (l vline) render(w int) string {
 		used += lipgloss.Width(s.text)
 	}
 	if w > used {
-		b.WriteString(strings.Repeat(" ", w-used))
+		b.WriteString(stylePanel.Render(strings.Repeat(" ", w-used)))
 	}
 	return b.String()
 }
@@ -145,7 +145,7 @@ func (m Model) chatPaneWidth() int {
 // renderHeader 渲染顶栏：品牌、服务状态、当前节点与端口。
 func (m Model) renderHeader() string {
 	left := " ◆ GHOSTNET "
-	pill := " LISTENING "
+	pill := " CONNECTED "
 	right := m.deps.SelfName + " · :" + strconv.Itoa(int(m.deps.Port)) + " "
 
 	gap := m.width - lipgloss.Width(left) - lipgloss.Width(pill) - lipgloss.Width(right)
@@ -155,7 +155,7 @@ func (m Model) renderHeader() string {
 	}
 
 	return styleBar.Render(left) +
-		stylePanel.Foreground(colGreen).Bold(true).Render(pill) +
+		lipgloss.NewStyle().Background(colPill).Foreground(lipgloss.Color("#FFFFFF")).Bold(true).Render(pill) +
 		styleBar.Render(strings.Repeat(" ", gap)) +
 		styleBar.Foreground(colLavender).Render(right)
 }
@@ -223,7 +223,7 @@ func (m Model) renderPeers(h, w int) string {
 	return strings.Join(lines, "\n")
 }
 
-// renderNodeCard 渲染一张节点卡片（两行）：名字与在线状态，短 ID 与未读/最近活跃。
+// renderNodeCard 渲染一张节点卡片（两行）：名字与在线状态，短 ID 与未读提示。
 func (m Model) renderNodeCard(n node, selected bool, w int) []string {
 	base := stylePanel
 	if selected {
@@ -263,11 +263,10 @@ func (m Model) renderNodeCard(n node, selected bool, w int) []string {
 	var right string
 	rightStyle := base.Foreground(colFaint)
 	if n.unread > 0 {
-		right = fmt.Sprintf("%d new ", n.unread)
+		right = unreadLabel(n.unread) + " "
 		rightStyle = base.Foreground(colPurple).Bold(true)
 	} else {
-		ago := time.Since(n.peer.LastSeen)
-		right = relTime(ago) + " "
+		right = relTime(time.Since(n.peer.LastSeen)) + " "
 	}
 
 	gap2 := w - lipgloss.Width(left) - lipgloss.Width(right)
@@ -281,6 +280,14 @@ func (m Model) renderNodeCard(n node, selected bool, w int) []string {
 	}
 
 	return []string{line1, line2}
+}
+
+// unreadLabel 返回未读条数的文案。
+func unreadLabel(n int) string {
+	if n == 1 {
+		return "1 new message"
+	}
+	return fmt.Sprintf("%d new messages", n)
 }
 
 // verticalRule 生成一条高度为 h 的竖线。
@@ -307,7 +314,7 @@ func (m Model) renderChat(h, w int) string {
 		titleStyle = lipgloss.NewStyle().Foreground(colText).Bold(true)
 		switch {
 		case m.chatTop >= 0:
-			right = "HISTORY · PGDN 恢复 "
+			right = "HISTORY "
 		case cur.online:
 			right = "SESSION ACTIVE "
 		default:
@@ -328,7 +335,6 @@ func (m Model) renderChat(h, w int) string {
 	if gap < 0 {
 		gap = 0
 	}
-
 	lines := []string{
 		titleStyle.Render(title) +
 			stylePanel.Render(strings.Repeat(" ", gap)) +
@@ -347,7 +353,7 @@ func (m Model) renderChat(h, w int) string {
 	}
 
 	if len(body) == 0 {
-		// 空会话：把提示放在垂直中部，而不是贴着底部。
+		// 空会话：提示放在垂直中部，避免贴着底部像一条刚收到的消息。
 		hint := " 还没有消息，按 Enter 发送第一条"
 		if !ok {
 			hint = " 等待发现局域网内的其他节点"
@@ -357,17 +363,17 @@ func (m Model) renderChat(h, w int) string {
 			pad = 0
 		}
 		for i := 0; i < pad; i++ {
-			lines = append(lines, "")
+			lines = append(lines, stylePanel.Render(strings.Repeat(" ", w)))
 		}
 		lines = append(lines, styleFaint.Render(fit(hint, w)))
 	} else {
-		// 消息沉底：空白全部补在上方，最新的永远贴着输入框。
+		// 消息沉底：空白全部补在上方，最新一条永远贴着输入条。
 		pad := contentH - len(body)
 		if pad < 0 {
 			pad = 0
 		}
 		for i := 0; i < pad; i++ {
-			lines = append(lines, "")
+			lines = append(lines, stylePanel.Render(strings.Repeat(" ", w)))
 		}
 		for _, l := range body {
 			lines = append(lines, l.render(w))
@@ -378,7 +384,7 @@ func (m Model) renderChat(h, w int) string {
 		lines = lines[:h]
 	}
 	for len(lines) < h {
-		lines = append(lines, "")
+		lines = append(lines, stylePanel.Render(strings.Repeat(" ", w)))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -410,7 +416,7 @@ func (m Model) chatBody(peerID string, w, contentH int) []vline {
 
 	var out []vline
 	for i := start; i < len(perEntry); i++ {
-		// 条目之间留一行空白，否则时间、发送者、正文会糊成一片。
+		// 条目之间留一行空白，否则消息会糊成一片。
 		if i > start {
 			out = append(out, vline{text: ""})
 		}
@@ -429,76 +435,69 @@ func (m Model) chatBody(peerID string, w, contentH int) []vline {
 	return out
 }
 
-// entryLines 把一条会话记录铺成若干行：可选的日期分隔、元信息行、缩进的正文。
+// entryLines 把一条会话记录铺成若干行：可选的日期分隔、元信息行、正文。
 //
-// 正文刻意不加整行背景：那会让每条消息看起来像被全选中的文本，也把整个右栏
-// 涂成一块蓝。层级靠"时间淡、发送者有色、正文缩进"来表达。
+// 元信息行是"发送者 + 时间"同一行，需要两种颜色，所以用 segs 拼。
+// 正文刻意不加任何底色：层级只靠名字颜色与时间灰度的对比，加底色会让每条
+// 消息看起来像被选中的文本，也把右栏涂成一块色板。
 func entryLines(e chatEntry, sender string, prev time.Time, w int, first bool) []vline {
 	var out []vline
 
 	if first || e.at.YearDay() != prev.YearDay() || e.at.Year() != prev.Year() {
-		out = append(out, vline{text: " " + e.at.Format("2006-01-02"), style: styleFaint})
+		out = append(out, vline{text: " " + e.at.Format("2006-01-02"), style: stylePanel.Foreground(colFaint)})
 		out = append(out, vline{text: " " + strings.Repeat("─", min(w-2, 24)), style: styleRule})
 	}
 
-	// 元信息行：时间（低对比）+ 发送者（强调色）。
-	stamp := " " + e.at.Format("15:04:05")
+	stamp := e.at.Format("15:04:05")
+	label := "YOU"
+	labelStyle := stylePanel.Foreground(colPurple).Bold(true)
+	if !e.self {
+		label = strings.ToUpper(sender)
+		labelStyle = stylePanel.Foreground(colLavender).Bold(true)
+	}
+
+	// 名字与时间同占一行，名字在前。留 2 列给它们之间的空格。
+	label = truncate(label, max(0, w-lipgloss.Width(stamp)-3))
+	out = append(out, vline{segs: []seg{
+		{text: " " + label, style: labelStyle},
+		{text: "  " + stamp, style: stylePanel.Foreground(colFaint)},
+	}})
+
 	if e.failure {
-		out = append(out, vline{text: stamp + "  " + truncate("发送失败", max(0, w-lipgloss.Width(stamp)-2)), style: styleFaint})
-		for _, part := range wrap(e.body, w-4) {
-			out = append(out, vline{text: "    " + part, style: styleRed})
+		for _, part := range wrap(e.body, w-2) {
+			out = append(out, vline{text: " " + part, style: stylePanel.Foreground(colRed)})
 		}
 		return out
 	}
 
-	label := "YOU"
-	labelStyle := stylePurple.Bold(true)
-	if !e.self {
-		label = strings.ToUpper(sender)
-		labelStyle = styleLavender.Bold(true)
-	}
-
-	room := w - lipgloss.Width(stamp) - 2
-	out = append(out, vline{segs: []seg{
-		{text: stamp, style: styleFaint},
-		{text: "  ", style: styleText},
-		{text: truncate(label, max(0, room)), style: labelStyle},
-	}})
-
 	for _, raw := range strings.Split(e.body, "\n") {
-		for _, part := range wrap(raw, w-4) {
-			out = append(out, vline{text: "    " + part, style: styleText})
+		for _, part := range wrap(raw, w-2) {
+			out = append(out, vline{text: " " + part, style: stylePanel.Foreground(colText)})
 		}
 	}
 	return out
 }
 
-// renderInput 渲染输入条：整宽底色，与上方会话区形成一条明确的带。
+// renderInput 渲染输入行。
 func (m Model) renderInput() string {
 	promptColor := colPurple
-	textStyle := stylePanel.Foreground(colText)
 	if m.focus == focusList {
-		// 焦点不在输入框时连文字一起压暗：只换提示符的颜色太不明显，
-		// 用户按了 Tab 之后应该一眼看出"现在打字不会发出去"。
 		promptColor = colFaint
-		textStyle = stylePanel.Foreground(colFaint)
 	}
 
-	prompt := " › "
-	left := stylePanel.Foreground(promptColor).Bold(true).Render(prompt)
-
+	left := stylePanel.Foreground(promptColor).Bold(true).Render(" › ")
 	text := m.input.View()
-	if d := m.width - lipgloss.Width(prompt) - lipgloss.Width(text); d > 0 {
+	if d := m.width - lipgloss.Width(" › ") - lipgloss.Width(text); d > 0 {
 		text += strings.Repeat(" ", d)
 	}
-	return left + textStyle.Render(text)
+	return left + stylePanel.Render(text)
 }
 
 // renderStatus 渲染底栏：左侧固定提示，右侧最近一次操作结果。
 func (m Model) renderStatus() string {
-	hints := " ENTER 发送 · TAB 切换 · ↑↓ 选择 · PGUP/PGDN 滚动 · CTRL+C 退出 "
+	hints := " ENTER Send · TAB Switch · ↑↓ Navigate · PGUP/PGDN Scroll · CTRL+C Exit "
 	if lipgloss.Width(hints) > m.width {
-		hints = " TAB 切换 · CTRL+C 退出 "
+		hints = " TAB Switch · CTRL+C Exit "
 	}
 
 	left := styleFaint.Render(hints)
