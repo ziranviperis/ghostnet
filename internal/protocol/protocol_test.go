@@ -8,6 +8,8 @@ import (
 	"time"
 )
 
+// TestWriteMessageFraming 验证写出的一条消息以换行结尾且可被完整解析。
+// @param  t 测试上下文
 func TestWriteMessageFraming(t *testing.T) {
 	a, b := net.Pipe()
 	defer a.Close()
@@ -30,6 +32,8 @@ func TestWriteMessageFraming(t *testing.T) {
 	}
 }
 
+// TestTwoMessagesStaySeparate 验证连续写出的两条消息不会粘连。
+// @param  t 测试上下文
 func TestTwoMessagesStaySeparate(t *testing.T) {
 	a, b := net.Pipe()
 	defer a.Close()

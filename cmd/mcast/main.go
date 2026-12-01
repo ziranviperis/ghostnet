@@ -6,6 +6,7 @@ import (
 	"time"
 )
 
+// getNetInterfaces 遍历并打印可用于组播的网卡名与非链路本地 IPv4 地址。
 func getNetInterfaces() {
 	ifaces, err := net.Interfaces()
 	if err != nil {
@@ -53,6 +54,7 @@ func getNetInterfaces() {
 	}
 }
 
+// main 演示在指定网卡上加入组播组并收发一条 UDP 消息。
 func main() {
 	ifi, err := net.InterfaceByName("WLAN")
 	if err != nil {
