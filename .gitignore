@@ -1,3 +1,6 @@
 *.exe
 *.test
 *.out
+# ½»²æ±àÒë²úÎï
+/ghostnet-linux
+/ghostnet

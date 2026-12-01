@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"sync"
+	"time"
 
 	"github.com/ziranviperis/ghostnet/internal/protocol"
 )
@@ -15,14 +16,22 @@ import (
 // msgHandler 在收到一条入站消息时被调用。参数是消息来源与已解码的消息。
 type msgHandler func(from net.Addr, m protocol.Message)
 
+// defaultIdleTimeout 是一条入站连接允许的最长静默时间。
+//
+// 本协议里一条消息就是一次投递，任何超过这个时间还没发出完整消息的连接，要么
+// 对端卡死，要么是有人在占着连接不放。没有这个上限，几百条空连接就能让服务端
+// 常驻几百个 goroutine 和文件描述符——实测中一条挂起的连接会一直活到进程结束。
+const defaultIdleTimeout = 60 * time.Second
+
 // server 是入站连接的管理者：并发接受外部连接，每条连接一个 goroutine。
 //
 // 并发是必须的：发现层可以同时看到多个节点，串行处理会让第二个对端一直排队，
 // 而且一个阻塞不发的对端会把整台机器拖死。
 type server struct {
-	ln        net.Listener
-	onMsg     msgHandler
-	serveDone chan struct{}
+	ln          net.Listener
+	onMsg       msgHandler
+	idleTimeout time.Duration
+	serveDone   chan struct{}
 
 	mu    sync.Mutex
 	conns map[net.Conn]struct{}
@@ -32,10 +41,11 @@ type server struct {
 // newServer 用已建好的 listener 构造 server。onMsg 可以为 nil。
 func newServer(ln net.Listener, onMsg msgHandler) *server {
 	return &server{
-		ln:        ln,
-		onMsg:     onMsg,
-		serveDone: make(chan struct{}),
-		conns:     make(map[net.Conn]struct{}),
+		ln:          ln,
+		onMsg:       onMsg,
+		idleTimeout: defaultIdleTimeout,
+		serveDone:   make(chan struct{}),
+		conns:       make(map[net.Conn]struct{}),
 	}
 }
 
@@ -84,6 +94,13 @@ func (s *server) handle(conn net.Conn) {
 
 	reader := bufio.NewReader(conn)
 	for {
+		// 每次读之前重置超时。限制的是"静默"而不是"连接总时长"：
+		// 一个持续发消息的长连接不会被误杀，而一条挂着不说话的连接会被踢掉。
+		if err := conn.SetReadDeadline(time.Now().Add(s.idleTimeout)); err != nil {
+			slog.Warn("set read deadline failed", "addr", conn.RemoteAddr(), "err", err)
+			return
+		}
+
 		m, err := protocol.ReadMessage(reader)
 		if err != nil {
 			switch {
@@ -91,6 +108,8 @@ func (s *server) handle(conn net.Conn) {
 				slog.Info("peer disconnected", "addr", conn.RemoteAddr())
 			case errors.Is(err, net.ErrClosed):
 				// shutdown 主动关掉的连接，不是故障。
+			case isTimeout(err):
+				slog.Info("peer idle timeout", "addr", conn.RemoteAddr(), "idle", s.idleTimeout)
 			default:
 				slog.Warn("read failed", "addr", conn.RemoteAddr(), "err", err)
 			}
@@ -100,6 +119,13 @@ func (s *server) handle(conn net.Conn) {
 			s.onMsg(conn.RemoteAddr(), m)
 		}
 	}
+}
+
+// isTimeout 判断错误是否为超时。读超时和真正的读失败要分开处理：前者是策略生效，
+// 后者才是故障。
+func isTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }
 
 // shutdown 停止接受新连接、关闭所有已建立的连接，并等待处理 goroutine 退出。

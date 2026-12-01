@@ -2,19 +2,24 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"net"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
+
+	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/ziranviperis/ghostnet/internal/beacon"
 	"github.com/ziranviperis/ghostnet/internal/discovery"
 	"github.com/ziranviperis/ghostnet/internal/identity"
 	"github.com/ziranviperis/ghostnet/internal/peer"
 	"github.com/ziranviperis/ghostnet/internal/protocol"
+	"github.com/ziranviperis/ghostnet/internal/tui"
 )
 
 const defaultAddr = "127.0.0.1:9000"
@@ -68,6 +73,13 @@ type daemonConfig struct {
 	id   *identity.Identity
 	name string
 	port uint16
+
+	// headless 强制使用行式 REPL。默认情况下，stdin 不是终端时也会自动降级，
+	// 所以这个开关只在"终端里但想要行式交互"时才需要。
+	headless bool
+
+	// debug 把日志级别切到 Debug。
+	debug bool
 }
 
 // runDaemon 启动发现层、TCP 监听与命令行交互，阻塞直到 ctx 被取消或任一层出错。
@@ -88,8 +100,21 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 	store := peer.NewStore()
 	ann := discovery.NewAnnounce(cfg.id, cfg.name, cfg.port)
 
-	r := &repl{store: store, me: cfg.id, quit: cancel}
-	srv := newServer(ln, r.onMessage)
+	// 决定交互方式。stdin 不是终端时（管道喂命令、重定向输出、跑在服务里）
+	// 全屏界面无法工作，必须降级到行式 REPL。
+	headless := cfg.headless || !stdinIsTTY()
+	slog.Info("ui ready", "headless", headless, "forced", cfg.headless)
+
+	var srv *server
+	if headless {
+		r := &repl{store: store, me: cfg.id, quit: cancel}
+		srv = newServer(ln, r.onMessage)
+		go r.watchPeers(ctx)
+		go r.run()
+	} else {
+		srv = newServer(ln, nil)
+		startTUI(ctx, cancel, cfg, store, srv)
+	}
 
 	slog.Info("daemon starting",
 		"id", ann.ID,
@@ -110,9 +135,6 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.serve() }()
-
-	go r.watchPeers(ctx)
-	go r.run()
 
 	var runErr error
 	select {
@@ -139,11 +161,76 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 	return runErr
 }
 
+// inboxSize 是入站消息在交给界面之前的缓冲区长度。
+const inboxSize = 64
+
+// startTUI 启动全屏界面。它在后台运行；界面退出即视为请求整体停止。
+func startTUI(ctx context.Context, cancel context.CancelFunc, cfg daemonConfig, store *peer.Store, srv *server) {
+	// 全屏界面独占终端，日志必须先离开 stderr：一行日志就足以让输入行错位。
+	restore := redirectLogsToConfigFile()
+
+	inbox := make(chan tui.IncomingMsg, inboxSize)
+	srv.onMsg = func(_ net.Addr, m protocol.Message) {
+		select {
+		case inbox <- tui.IncomingMsg{FromID: m.From, Body: m.Body}:
+		default:
+			// 界面处理不过来时丢消息，而不是反压网络层——让 UI 拖住网络层，
+			// 会把整条连接甚至整轮发现的处理一起卡死。
+		}
+	}
+
+	model := tui.New(tui.Deps{
+		SelfID:   cfg.id.ID(),
+		SelfName: cfg.name,
+		Port:     cfg.port,
+		Store:    store,
+		Inbox:    inbox,
+		Quit:     cancel,
+	})
+	prog := tea.NewProgram(model, tea.WithAltScreen())
+
+	go func() {
+		<-ctx.Done()
+		prog.Quit()
+	}()
+
+	go func() {
+		_, err := prog.Run()
+		// 界面已退出，把日志还给 stderr，避免继续往已关闭的文件里写。
+		restore()
+		if err != nil {
+			slog.Error("tui exited", "err", err)
+		}
+		cancel()
+	}()
+}
+
+// redirectLogsToConfigFile 把日志改写到配置目录下的文件，返回还原函数。
+//
+// 定位不到目录或打不开文件时退化为"保持在 stderr"：界面可能因此被打乱，但
+// 总比因为日志问题根本起不来要好。
+func redirectLogsToConfigFile() func() {
+	dir, err := identity.ConfigDir()
+	if err != nil {
+		slog.Warn("cannot locate config dir, logs stay on stderr", "err", err)
+		return func() {}
+	}
+
+	restore, err := redirectLogs(filepath.Join(dir, "ghostnet.log"))
+	if err != nil {
+		slog.Warn("cannot open log file, logs stay on stderr", "err", err)
+		return func() {}
+	}
+	return restore
+}
+
 // parseDaemon 解析 daemon 子命令的参数，并把参数收敛到 announce 能接受的范围内。
 func parseDaemon(args []string, id *identity.Identity) (daemonConfig, error) {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	name := fs.String("name", defaultName(id), "本节点的展示名")
 	port := fs.Int("port", defaultPort, "对端可访问的 TCP 端口，随 announce 一起广播")
+	headless := fs.Bool("headless", false, "强制使用行式 REPL（stdin 非终端时会自动降级）")
+	debug := fs.Bool("debug", false, "输出 Debug 级日志，包含每轮广播的噪音")
 
 	if err := fs.Parse(args); err != nil {
 		return daemonConfig{}, err
@@ -155,7 +242,13 @@ func parseDaemon(args []string, id *identity.Identity) (daemonConfig, error) {
 		return daemonConfig{}, fmt.Errorf("name too long: %d bytes, max %d", len(*name), discovery.MaxNameLen)
 	}
 
-	return daemonConfig{id: id, name: *name, port: uint16(*port)}, nil
+	return daemonConfig{
+		id:       id,
+		name:     *name,
+		port:     uint16(*port),
+		headless: *headless,
+		debug:    *debug,
+	}, nil
 }
 
 // defaultName 返回默认展示名：主机名，取不到时退回身份 ID 的短形式。
@@ -190,9 +283,15 @@ func main() {
 	case "daemon":
 		cfg, err := parseDaemon(os.Args[2:], id)
 		if err != nil {
+			// -h / --help 是用户的正常请求，flag 包用它来中断解析。
+			// 这不是错误，不该打 ERROR 日志、也不该用非零码退出。
+			if errors.Is(err, flag.ErrHelp) {
+				return
+			}
 			slog.Error("bad daemon arguments", "err", err)
 			os.Exit(2)
 		}
+		setLogLevel(cfg.debug)
 
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 		defer stop()

@@ -74,13 +74,25 @@ func pubKeyToID(pub ed25519.PublicKey) string {
 	return hex.EncodeToString(h[:16])
 }
 
-// LoadOrCreate 从默认配置目录加载身份，首次运行时生成密钥并持久化。
-func LoadOrCreate() (*Identity, error) {
+// ConfigDir 返回 ghostnet 的用户配置目录，不创建也不保证存在。
+//
+// 它是本程序所有本地状态（身份、日志、将来的备注）的唯一根目录。放在这里是为了
+// 让"配置放在哪"只有一处定义——任何别处再手拼一次路径，都会在改名时漏掉。
+func ConfigDir() (string, error) {
 	base, err := os.UserConfigDir()
 	if err != nil {
-		return nil, fmt.Errorf("get config dir: %w", err)
+		return "", fmt.Errorf("get config dir: %w", err)
 	}
-	return loadOrCreate(filepath.Join(base, dirName))
+	return filepath.Join(base, dirName), nil
+}
+
+// LoadOrCreate 从默认配置目录加载身份，首次运行时生成密钥并持久化。
+func LoadOrCreate() (*Identity, error) {
+	dir, err := ConfigDir()
+	if err != nil {
+		return nil, err
+	}
+	return loadOrCreate(dir)
 }
 
 // loadOrCreate 在 dir 目录下加载或创建密钥，与默认目录解耦以便独立测试。

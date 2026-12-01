@@ -24,6 +24,19 @@ const (
 // minPeerKeyLen 是通过 ID 前缀选中节点时要求的最短长度，避免一个字符匹配到一堆人。
 const minPeerKeyLen = 4
 
+// stdinIsTTY 判断标准输入是否连着一个终端。
+//
+// 管道喂命令、重定向输出、以及跑在服务管理器下时，stdin 都不是字符设备。这类
+// 场景下全屏界面无法工作，必须降级到行式 REPL。用字符设备位判断即可，不需要
+// 引入额外依赖。
+func stdinIsTTY() bool {
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
 // repl 是 daemon 的命令行交互层：读 stdin 上的命令、打印入站消息、显示节点变化。
 //
 // 它同时被多个 goroutine 调用（每个入站连接一个、节点监看一个、用户输入一个），

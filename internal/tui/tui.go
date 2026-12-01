@@ -1,0 +1,501 @@
+// Package tui 提供 daemon 的全屏交互界面。
+//
+// 它与外部世界只有一个方向的耦合：网络事件先进一个有缓冲的 channel，界面再用
+// tea.Cmd 逐个取出来。刻意不用 tea.Program.Send——那个调用在程序退出后会永久
+// 阻塞，而调用方是网络 goroutine，不值得为了少几行代码给它埋这个雷。
+//
+// 节点表则直接读 peer.Store 的快照：Store 本身并发安全，快照是值拷贝，不共享
+// 任何可变状态。
+package tui
+
+import (
+	"net"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/charmbracelet/bubbles/textinput"
+	tea "github.com/charmbracelet/bubbletea"
+
+	"github.com/ziranviperis/ghostnet/internal/identity"
+	"github.com/ziranviperis/ghostnet/internal/peer"
+	"github.com/ziranviperis/ghostnet/internal/protocol"
+)
+
+// IncomingMsg 是一条收到的消息。展示用的名字由界面自己从节点表反查，网络层
+// 只负责把 PeerID 和正文送进来。
+type IncomingMsg struct {
+	FromID string
+	Body   string
+}
+
+// sentMsg 是一次发送的结果，由 tea.Cmd 在后台完成后回投。
+type sentMsg struct {
+	toID string
+	body string
+	at   time.Time
+	err  error
+}
+
+// tickMsg 驱动节点表刷新与相对时间重绘。
+type tickMsg time.Time
+
+// chatEntry 是一条会话记录。
+//
+// at 是本地收到的时刻，不是发送方的时刻：协议里没有时间字段，与其伪造一个
+// 可能因时钟不同步而错乱的发送时间，不如老实记录"我是什么时候收到的"。
+type chatEntry struct {
+	at      time.Time
+	fromID  string // 对端 PeerID；自己发的为空
+	self    bool
+	body    string
+	failure bool // 这一行是发送失败的提示，不是真正的消息
+}
+
+// node 是左栏的一行：节点本身 + 它此刻在线与否 + 未读条数。
+type node struct {
+	peer   peer.Peer
+	online bool
+	unread int
+}
+
+// statusKind 决定状态栏文字的颜色。
+type statusKind int
+
+const (
+	statusInfo statusKind = iota
+	statusOK
+	statusErr
+)
+
+const (
+	// maxChatEntries 是每个会话保留的最大条数。
+	maxChatEntries = 300
+	// maxOfflineShown 是最多展示多少个已离线节点。离线项只是"最近见过"的
+	// 记忆，留太多既没用又挤占列表。
+	maxOfflineShown = 20
+	// maxKnown 是"见过"总表的硬上限，防止长期运行后无限增长。
+	maxKnown = 200
+)
+
+// Deps 是界面的外部依赖。
+type Deps struct {
+	SelfID   string
+	SelfName string
+	Port     uint16
+	Store    *peer.Store        // 只读，周期性取快照
+	Inbox    <-chan IncomingMsg // 网络层投递入站消息
+	Quit     func()             // 请求整个 daemon 停止
+}
+
+// focus 表示当前按键落在哪个区域。
+type focus int
+
+const (
+	focusInput focus = iota
+	focusList
+)
+
+// Model 是界面的全部状态。它只被 Update 改动。
+type Model struct {
+	deps  Deps
+	input textinput.Model
+
+	nodes []node
+	sel   int
+	known map[string]peer.Peer // 见过的节点，用于把掉线的人留在列表里
+
+	chat   map[string][]chatEntry
+	unread map[string]int
+
+	// chatTop 是会话区顶端锚定的条目下标，-1 表示贴在最新消息上。
+	// 用"锚定下标"而不是"从底部偏移 N 行"：新消息到达时下标不变，正在翻
+	// 历史的用户不会被强行拽回底部。
+	chatTop int
+
+	focus focus
+
+	width, height int
+	status        string
+	statusKind    statusKind
+}
+
+// New 构造初始界面。
+//
+// 初始焦点放在输入框：绝大多数时候用户是在跟当前选中的节点说话，而节点会在
+// 第一轮 tick 之后自动选中第一个。
+func New(d Deps) Model {
+	ti := textinput.New()
+	ti.Placeholder = "输入消息…"
+	ti.CharLimit = 1024
+	ti.Prompt = ""
+	// 先给一个保守宽度；第一帧 WindowSizeMsg 到达后会按终端宽度重设。
+	ti.Width = 40
+
+	return Model{
+		deps:    d,
+		input:   ti,
+		known:   make(map[string]peer.Peer),
+		chat:    make(map[string][]chatEntry),
+		unread:  make(map[string]int),
+		chatTop: -1,
+		focus:   focusInput,
+		// 初始不写状态文字：左栏的"正在发现…"和会话区空态已经把这件事说清楚了。
+		// 状态栏留给操作反馈，免得一条永远不会自己消失的提示长驻在那里。
+		status: "",
+	}
+}
+
+// Init 启动光标闪烁、第一轮 tick 和入站消息泵。
+func (m Model) Init() tea.Cmd {
+	return tea.Batch(textinput.Blink, m.tick(), waitIncoming(m.deps.Inbox))
+}
+
+// tick 安排下一轮刷新。
+func (m Model) tick() tea.Cmd {
+	return tea.Tick(time.Second, func(t time.Time) tea.Msg { return tickMsg(t) })
+}
+
+// waitIncoming 从 inbox 取一条消息交给 Update，取完由 Update 再调一次。
+//
+// 这是把外部 channel 接进 bubbletea 的标准做法：不阻塞事件循环，也不需要
+// Program.Send。
+func waitIncoming(in <-chan IncomingMsg) tea.Cmd {
+	return func() tea.Msg {
+		msg, ok := <-in
+		if !ok {
+			return nil
+		}
+		return msg
+	}
+}
+
+// Update 处理一条消息并返回新状态。
+func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
+	switch msg := msg.(type) {
+	case tea.WindowSizeMsg:
+		m.width, m.height = msg.Width, msg.Height
+		// 输入框必须限宽：超过终端宽度它会折行，把底下的状态栏顶出屏幕。
+		w := m.width - 4
+		if w < 10 {
+			w = 10
+		}
+		m.input.Width = w
+		return m, nil
+
+	case tea.KeyMsg:
+		return m.handleKey(msg)
+
+	case tickMsg:
+		m.refresh()
+		return m, m.tick()
+
+	case IncomingMsg:
+		// 不在看这个人时累计未读；正在看就直接读，不需要提醒。
+		if cur, ok := m.selected(); !ok || cur.peer.ID != msg.FromID {
+			m.unread[msg.FromID]++
+		}
+		m.appendChat(msg.FromID, chatEntry{at: time.Now(), fromID: msg.FromID, body: msg.Body})
+		m.refresh()
+		return m, waitIncoming(m.deps.Inbox)
+
+	case sentMsg:
+		if msg.err != nil {
+			m.appendChat(msg.toID, chatEntry{at: msg.at, body: "发送失败：" + msg.err.Error(), failure: true})
+			m.setStatus("发送失败："+msg.err.Error(), statusErr)
+		} else {
+			m.appendChat(msg.toID, chatEntry{at: msg.at, self: true, body: msg.body})
+			m.setStatus("已发送", statusOK)
+		}
+		return m, nil
+	}
+
+	return m, nil
+}
+
+// handleKey 处理按键。焦点决定按键归属，避免"打字时方向键乱跳列表"。
+func (m Model) handleKey(k tea.KeyMsg) (tea.Model, tea.Cmd) {
+	switch k.String() {
+	case "ctrl+c":
+		m.deps.Quit()
+		return m, tea.Quit
+	case "pgup":
+		// 会话翻页放在最外层：写消息时也可能想回看上文，而 textinput 不占用
+		// 这两个键，不会冲突。
+		m.scrollChat(-1)
+		return m, nil
+	case "pgdown":
+		m.scrollChat(+1)
+		return m, nil
+	case "tab":
+		if m.focus == focusInput {
+			m.focus = focusList
+			m.input.Blur()
+			return m, nil
+		}
+		m.focus = focusInput
+		return m, m.input.Focus()
+	case "esc":
+		if m.focus == focusList {
+			m.focus = focusInput
+			return m, m.input.Focus()
+		}
+	}
+
+	if m.focus == focusInput {
+		if k.String() == "enter" {
+			return m.send()
+		}
+		var cmd tea.Cmd
+		m.input, cmd = m.input.Update(k)
+		return m, cmd
+	}
+
+	// 焦点在节点列表上。
+	switch k.String() {
+	case "enter":
+		m.focus = focusInput
+		return m, m.input.Focus()
+	case "up", "k":
+		m.moveSelection(-1)
+	case "down", "j":
+		m.moveSelection(+1)
+	}
+	return m, nil
+}
+
+// moveSelection 在节点列表里移动一格，并让窗口跟随。
+func (m *Model) moveSelection(delta int) {
+	if len(m.nodes) == 0 {
+		return
+	}
+	next := m.sel + delta
+	if next < 0 {
+		next = 0
+	}
+	if next >= len(m.nodes) {
+		next = len(m.nodes) - 1
+	}
+	if next == m.sel {
+		return
+	}
+	m.sel = next
+	m.chatTop = -1 // 换个人就从最新消息看起
+	m.unread[m.nodes[next].peer.ID] = 0
+	// 同步未读计数到列表项上，避免要等下一轮 tick 才刷新。
+	for i := range m.nodes {
+		if m.nodes[i].peer.ID == m.nodes[next].peer.ID {
+			m.nodes[i].unread = 0
+		}
+	}
+}
+
+// scrollChat 调整会话区的锚点。delta 为负表示往前翻。
+//
+// 向上翻时把锚点从 -1 固定成具体下标；翻回底部时重新变回 -1，恢复"跟随最新"。
+func (m *Model) scrollChat(delta int) {
+	cur, ok := m.selected()
+	if !ok {
+		return
+	}
+	entries := m.chat[cur.peer.ID]
+	if len(entries) == 0 {
+		return
+	}
+
+	if m.chatTop < 0 {
+		// 当前贴在底部：往上翻从倒数第二条开始（最后一条正在看）。
+		m.chatTop = len(entries) - 1
+	}
+
+	m.chatTop += delta
+	if m.chatTop >= len(entries)-1 {
+		m.chatTop = -1 // 回到最新
+		return
+	}
+	if m.chatTop < 0 {
+		m.chatTop = 0
+	}
+}
+
+// send 把输入框里的文本发给当前选中的节点。
+//
+// 真正的拨号在网络里进行，否则一次 3 秒的连接超时会让整个界面卡住 3 秒。
+func (m Model) send() (tea.Model, tea.Cmd) {
+	text := strings.TrimSpace(m.input.Value())
+	if text == "" {
+		return m, nil
+	}
+
+	cur, ok := m.selected()
+	if !ok {
+		m.setStatus("还没有发现任何节点", statusErr)
+		return m, nil
+	}
+	if !cur.online {
+		m.setStatus(cur.peer.Name+" 当前不在线", statusErr)
+		return m, nil
+	}
+
+	target := cur.peer
+	at := time.Now()
+	m.input.Reset()
+	m.chatTop = -1 // 发完自动跳到底部
+	m.setStatus("发送中…", statusInfo)
+
+	selfID := m.deps.SelfID
+	return m, func() tea.Msg {
+		err := sendChat(target.Addr, selfID, text)
+		return sentMsg{toID: target.ID, body: text, at: at, err: err}
+	}
+}
+
+// sendChat 用一次短连接投递一条消息。
+func sendChat(addr, from, body string) error {
+	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
+	return protocol.WriteMessage(conn, protocol.Message{Type: "chat", From: from, Body: body})
+}
+
+// setStatus 更新状态栏文字与颜色。
+func (m *Model) setStatus(text string, kind statusKind) {
+	m.status = text
+	m.statusKind = kind
+}
+
+// selected 返回当前选中的节点。
+func (m Model) selected() (node, bool) {
+	if m.sel < 0 || m.sel >= len(m.nodes) {
+		return node{}, false
+	}
+	return m.nodes[m.sel], true
+}
+
+// refresh 重建节点列表：在线节点来自 Store 快照，离线节点来自"见过"的记忆。
+func (m *Model) refresh() {
+	snapshot := m.deps.Store.Snapshot()
+
+	onlineIDs := make(map[string]struct{}, len(snapshot))
+	for _, p := range snapshot {
+		onlineIDs[p.ID] = struct{}{}
+		m.known[p.ID] = p
+	}
+
+	var offline []peer.Peer
+	for id, p := range m.known {
+		if _, ok := onlineIDs[id]; !ok {
+			offline = append(offline, p)
+		}
+	}
+	sort.Slice(offline, func(i, j int) bool {
+		return offline[i].LastSeen.After(offline[j].LastSeen)
+	})
+	if len(offline) > maxOfflineShown {
+		m.pruneKnown(onlineIDs, offline[maxOfflineShown:])
+		offline = offline[:maxOfflineShown]
+	}
+
+	selectedID := ""
+	if cur, ok := m.selected(); ok {
+		selectedID = cur.peer.ID
+	}
+
+	nodes := make([]node, 0, len(snapshot)+len(offline))
+	for _, p := range snapshot {
+		nodes = append(nodes, node{peer: p, online: true, unread: m.unread[p.ID]})
+	}
+	for _, p := range offline {
+		nodes = append(nodes, node{peer: p, online: false, unread: m.unread[p.ID]})
+	}
+
+	// 在线节点按名字排序，让列表不会因为宣告顺序而每秒抖动。
+	sort.SliceStable(nodes, func(i, j int) bool {
+		if nodes[i].online != nodes[j].online {
+			return nodes[i].online
+		}
+		return strings.ToLower(nodeName(nodes[i])) < strings.ToLower(nodeName(nodes[j]))
+	})
+
+	m.nodes = nodes
+
+	// 选中项跟着 ID 走，而不是跟着下标。
+	m.sel = 0
+	if selectedID != "" {
+		for i, n := range m.nodes {
+			if n.peer.ID == selectedID {
+				m.sel = i
+				break
+			}
+		}
+	}
+	if m.sel >= len(m.nodes) {
+		m.sel = len(m.nodes) - 1
+	}
+	if m.sel < 0 {
+		m.sel = 0
+	}
+	if m.chatTop >= 0 {
+		if cur, ok := m.selected(); ok {
+			if n := len(m.chat[cur.peer.ID]); m.chatTop >= n {
+				m.chatTop = -1
+			}
+		} else {
+			m.chatTop = -1
+		}
+	}
+}
+
+// pruneKnown 从"见过"表里删掉不再展示的离线节点。
+func (m *Model) pruneKnown(onlineIDs map[string]struct{}, dropped []peer.Peer) {
+	for _, p := range dropped {
+		if _, ok := onlineIDs[p.ID]; !ok {
+			delete(m.known, p.ID)
+		}
+	}
+	if len(m.known) <= maxKnown {
+		return
+	}
+	// 还是超了就再按最后一次见到的时间清一批。
+	type kv struct {
+		id string
+		at time.Time
+	}
+	all := make([]kv, 0, len(m.known))
+	for id, p := range m.known {
+		all = append(all, kv{id: id, at: p.LastSeen})
+	}
+	sort.Slice(all, func(i, j int) bool { return all[i].at.After(all[j].at) })
+	for i := maxKnown; i < len(all); i++ {
+		delete(m.known, all[i].id)
+	}
+}
+
+// appendChat 追加一条会话记录，并裁掉过老的历史。
+func (m *Model) appendChat(key string, e chatEntry) {
+	entries := append(m.chat[key], e)
+	if n := len(entries); n > maxChatEntries {
+		entries = append([]chatEntry(nil), entries[n-maxChatEntries:]...)
+	}
+	m.chat[key] = entries
+}
+
+// nodeName 返回节点用于排序和展示的名字。
+func nodeName(n node) string {
+	if n.peer.Name != "" {
+		return n.peer.Name
+	}
+	return identity.ShortID(n.peer.ID)
+}
+
+// senderLabel 返回会话里显示用的发送者名字：有名字就用名字，没有就退回短 ID。
+func (m Model) senderLabel(id string) string {
+	if p, ok := m.known[id]; ok && p.Name != "" {
+		return p.Name
+	}
+	return identity.ShortID(id)
+}
