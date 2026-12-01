@@ -1,0 +1,59 @@
+package main
+
+import (
+	"bufio"
+	"encoding/json"
+	"net"
+	"testing"
+	"time"
+)
+
+func TestWriteMessageFraming(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+
+	go writeMessage(a, Message{Type: "chat", From: "alice", Body: "hello"})
+
+	reader := bufio.NewReader(b)
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		t.Fatalf("ReadString: %v", err)
+	}
+	var m Message
+	if err := json.Unmarshal([]byte(line), &m); err != nil {
+		t.Fatalf("Unmarshal: %v", err)
+	}
+	want := Message{Type: "chat", From: "alice", Body: "hello"}
+	if m != want {
+		t.Errorf("got %+v, want %+v", m, want)
+	}
+}
+
+func TestTwoMessagesStaySeparate(t *testing.T) {
+	a, b := net.Pipe()
+	defer a.Close()
+	defer b.Close()
+
+	b.SetReadDeadline(time.Now().Add(2 * time.Second)) // ← 见下
+
+	go func() {
+		writeMessage(a, Message{Type: "chat", From: "alice", Body: "first"})
+		writeMessage(a, Message{Type: "chat", From: "alice", Body: "second"})
+	}()
+
+	reader := bufio.NewReader(b)
+	for i, want := range []string{"first", "second"} {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			t.Fatalf("message %d: ReadString: %v", i, err)
+		}
+		var m Message
+		if err := json.Unmarshal([]byte(line), &m); err != nil {
+			t.Fatalf("message %d: Unmarshal: %v", i, err)
+		}
+		if m.Body != want {
+			t.Errorf("message %d: Body = %q, want %q", i, m.Body, want)
+		}
+	}
+}

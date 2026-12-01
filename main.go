@@ -90,7 +90,7 @@ func Dial() {
 	}
 	defer conn.Close()
 
-	if err := writerMessage(conn, Message{Type: "greeting", From: "client", Body: "Hello, server!"}); err != nil {
+	if err := writeMessage(conn, Message{Type: "greeting", From: "client", Body: "Hello, server!"}); err != nil {
 		slog.Error("write failed", "addr", addr, "err", err)
 		return
 	}

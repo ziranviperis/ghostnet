@@ -11,7 +11,7 @@ type Message struct {
 	Body string `json:"body"`
 }
 
-func writerMessage(w io.Writer, msg Message) error {
+func writeMessage(w io.Writer, msg Message) error {
 	data, err := json.Marshal(msg)
 	if err != nil {
 		return err
