@@ -23,7 +23,6 @@ func getNetInterfaces() {
 			continue
 		}
 
-		// ── 第二关：地址（仍在外层循环体内）──
 		addrs, err := iface.Addrs()
 		if err != nil {
 			continue
@@ -50,7 +49,7 @@ func getNetInterfaces() {
 			continue
 		}
 
-		fmt.Println(iface.Name, ipv4) // ← 全过滤完才输出
+		fmt.Println(iface.Name, ipv4)
 	}
 }
 

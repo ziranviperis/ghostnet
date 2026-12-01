@@ -21,23 +21,23 @@ type Store struct {
 	m  map[string]Peer
 }
 
-// NewStore 创建空的节点表。
-// @return 已初始化内部 map 的 Store
+// NewStore 创建一张空的节点表。
 func NewStore() *Store {
 	return &Store{m: make(map[string]Peer)}
 }
 
-// Upsert 插入或覆盖一个节点记录。
-// @param  p 待写入的节点，以其 ID 作为键
-// 注意：整条覆盖。新增地址必须先 Snapshot、合并、再 Upsert。
+// Upsert 以 p.ID 为键插入或覆盖一个节点记录。
+//
+// 注意：写入是整条覆盖。要追加地址，必须先 Snapshot、合并、再 Upsert。
 func (s *Store) Upsert(p Peer) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.m[p.ID] = p
 }
 
-// Snapshot 返回当前所有节点的副本，调用方修改结果不影响内部状态。
-// @return 节点切片副本，按 ID 升序排列
+// Snapshot 返回当前所有节点的副本，按 ID 升序排列。
+//
+// 调用方修改返回值不会影响 Store 的内部状态。
 func (s *Store) Snapshot() []Peer {
 	s.mu.RLock()
 
@@ -54,9 +54,9 @@ func (s *Store) Snapshot() []Peer {
 }
 
 // Expire 移除 LastSeen 早于 timeout 的节点，并返回被移除的数量。
-// 使用同一时刻 now 作为比较基准，避免遍历期间逐项取时间造成边界不一致。
-// @param  timeout 节点存活超时时间；非正数会使所有节点立即过期
-// @return 被移除的节点数
+//
+// 遍历以同一时刻作为比较基准，避免逐项取时间造成边界不一致。
+// timeout 为非正数时所有节点都会立即过期。
 func (s *Store) Expire(timeout time.Duration) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()

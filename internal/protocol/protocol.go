@@ -13,10 +13,9 @@ type Message struct {
 	Body string `json:"body"`
 }
 
-// WriteMessage 将消息序列化为 JSON 并追加换行后写出。
-// @param  w   目标写入端
-// @param  msg 待发送消息
-// @return 写入失败时返回错误
+// WriteMessage 将 msg 序列化为 JSON 并追加换行后写入 w。
+//
+// 序列化或写入失败时返回对应的错误。
 func WriteMessage(w io.Writer, msg Message) error {
 	data, err := json.Marshal(msg)
 	if err != nil {
@@ -27,9 +26,9 @@ func WriteMessage(w io.Writer, msg Message) error {
 	return err
 }
 
-// ReadMessage 读取一条以换行结尾的消息并解析；缺少结尾换行的消息视为不完整而丢弃。
-// @param  r 带缓冲的读取器
-// @return 解析出的消息；读取或解析失败时返回错误
+// ReadMessage 从 r 读取一条以换行结尾的消息并解析。
+//
+// 缺少结尾换行的消息被视为不完整，此时返回错误而不做解析。
 func ReadMessage(r *bufio.Reader) (Message, error) {
 	line, err := r.ReadString('\n')
 	if err != nil {

@@ -9,7 +9,6 @@ import (
 )
 
 // TestWriteMessageFraming 验证写出的一条消息以换行结尾且可被完整解析。
-// @param  t 测试上下文
 func TestWriteMessageFraming(t *testing.T) {
 	a, b := net.Pipe()
 	defer a.Close()
@@ -33,13 +32,13 @@ func TestWriteMessageFraming(t *testing.T) {
 }
 
 // TestTwoMessagesStaySeparate 验证连续写出的两条消息不会粘连。
-// @param  t 测试上下文
 func TestTwoMessagesStaySeparate(t *testing.T) {
 	a, b := net.Pipe()
 	defer a.Close()
 	defer b.Close()
 
-	b.SetReadDeadline(time.Now().Add(2 * time.Second)) // ← 见下
+	// 设读超时：写入方出错时测试直接失败，而不是一直挂住。
+	b.SetReadDeadline(time.Now().Add(2 * time.Second))
 
 	go func() {
 		WriteMessage(a, Message{Type: "chat", From: "alice", Body: "first"})

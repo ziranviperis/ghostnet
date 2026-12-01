@@ -7,7 +7,6 @@ import (
 )
 
 // TestIDStableAcrossReload 验证同一目录下重复加载得到相同身份 ID。
-// @param  t 测试上下文
 func TestIDStableAcrossReload(t *testing.T) {
 	dir := t.TempDir()
 
@@ -25,7 +24,6 @@ func TestIDStableAcrossReload(t *testing.T) {
 }
 
 // TestDifferentDirsGiveDifferentIDs 验证不同目录下生成的身份 ID 互不相同。
-// @param  t 测试上下文
 func TestDifferentDirsGiveDifferentIDs(t *testing.T) {
 	a, err := loadOrCreate(t.TempDir())
 	if err != nil {
@@ -41,7 +39,6 @@ func TestDifferentDirsGiveDifferentIDs(t *testing.T) {
 }
 
 // TestCorruptKeyFile 验证密钥文件长度非法时加载会返回错误。
-// @param  t 测试上下文
 func TestCorruptKeyFile(t *testing.T) {
 	dir := t.TempDir()
 	if err := os.WriteFile(filepath.Join(dir, keyFileName), []byte("too short"), 0o600); err != nil {
@@ -53,7 +50,6 @@ func TestCorruptKeyFile(t *testing.T) {
 }
 
 // TestSignatureSurvivesReload 验证重新加载身份后旧签名仍能通过校验。
-// @param  t 测试上下文
 func TestSignatureSurvivesReload(t *testing.T) {
 	dir := t.TempDir()
 
@@ -65,7 +61,7 @@ func TestSignatureSurvivesReload(t *testing.T) {
 	msg := []byte("hello ghostnet")
 	sig := a.Sign(msg)
 
-	b, err := loadOrCreate(dir) // 重新加载一遍，模拟"下次启动"
+	b, err := loadOrCreate(dir) // 重新加载一遍，模拟“下次启动”
 	if err != nil {
 		t.Fatalf("reload: %v", err)
 	}

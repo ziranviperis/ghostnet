@@ -19,43 +19,32 @@ type Identity struct {
 	Priv ed25519.PrivateKey
 }
 
-// ID 返回由公钥派生的稳定标识符。
-// @return 32 位十六进制 ID
+// ID 返回由公钥派生的稳定标识符，即 32 位十六进制字符串。
 func (id *Identity) ID() string {
 	return pubKeyToID(id.PublicKey())
 }
 
-// PublicKey 返回与私钥对应的 Ed25519 公钥。
-// @return 32 字节公钥
+// PublicKey 返回与私钥对应的 Ed25519 公钥，长度为 32 字节。
 func (id *Identity) PublicKey() ed25519.PublicKey {
 	return id.Priv.Public().(ed25519.PublicKey)
 }
 
-// Sign 使用私钥对消息进行签名。
-// @param  message 待签名的原始字节
-// @return 64 字节 Ed25519 签名
+// Sign 使用私钥对 message 签名，返回 64 字节的 Ed25519 签名。
 func (id *Identity) Sign(message []byte) []byte {
 	return ed25519.Sign(id.Priv, message)
 }
 
-// Verify 使用给定公钥校验签名。
-// @param  pub     验签用公钥
-// @param  message 原始消息
-// @param  sig     待校验签名
-// @return 签名有效返回 true
+// Verify 用 pub 校验 sig 是否为 message 的有效签名，验证通过时返回 true。
 func Verify(pub ed25519.PublicKey, message, sig []byte) bool {
 	return ed25519.Verify(pub, message, sig)
 }
 
-// PubKeyHex 返回公钥的十六进制字符串。
-// @return 64 位十六进制字符串
+// PubKeyHex 返回公钥的十六进制字符串，长度为 64 个字符。
 func (id *Identity) PubKeyHex() string {
 	return hex.EncodeToString(id.PublicKey())
 }
 
-// ShortID 截取 ID 前 8 个字符用于展示。
-// @param  id 完整 ID
-// @return 截断后的 ID（长度 ≤ 8）
+// ShortID 截取 id 的前 8 个字符用于展示，长度不足 8 时原样返回。
 func ShortID(id string) string {
 	if len(id) > 8 {
 		return id[:8]
@@ -63,16 +52,20 @@ func ShortID(id string) string {
 	return id
 }
 
-// pubKeyToID 由公钥计算 ID：SHA-256 取前 16 字节的十六进制。
-// @param  pub 公钥
-// @return 32 位十六进制 ID
+// IDFromPublicKey 由公钥派生稳定 ID，供其它包校验身份 ID 与公钥是否自洽。
+//
+// 它与 Identity.ID 共用同一段派生逻辑，避免出现第二份实现而分叉。
+func IDFromPublicKey(pub ed25519.PublicKey) string {
+	return pubKeyToID(pub)
+}
+
+// pubKeyToID 由公钥计算 ID：对公钥做 SHA-256，取前 16 字节的十六进制。
 func pubKeyToID(pub ed25519.PublicKey) string {
 	h := sha256.Sum256(pub)
 	return hex.EncodeToString(h[:16])
 }
 
-// LoadOrCreate 从默认配置目录加载身份，首次运行时生成并持久化。
-// @return 身份对象；失败时返回错误
+// LoadOrCreate 从默认配置目录加载身份，首次运行时生成密钥并持久化。
 func LoadOrCreate() (*Identity, error) {
 	base, err := os.UserConfigDir()
 	if err != nil {
@@ -81,9 +74,7 @@ func LoadOrCreate() (*Identity, error) {
 	return loadOrCreate(filepath.Join(base, dirName))
 }
 
-// loadOrCreate 在指定目录下加载或创建密钥，逻辑可独立测试。
-// @param  dir 密钥存放目录
-// @return 身份对象；失败时返回错误
+// loadOrCreate 在 dir 目录下加载或创建密钥，与默认目录解耦以便独立测试。
 func loadOrCreate(dir string) (*Identity, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("mkdir %s: %w", dir, err)

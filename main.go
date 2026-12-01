@@ -16,7 +16,8 @@ import (
 const defaultAddr = "127.0.0.1:9000"
 
 // handleConn 处理单个对端连接：循环读取消息并记录日志，直到对端断开或出错。
-// @param  conn 已建立的对端 TCP 连接，返回前会被关闭
+//
+// conn 是已建立的对端 TCP 连接，函数返回前会将其关闭。
 func handleConn(conn net.Conn) {
 	defer conn.Close()
 
