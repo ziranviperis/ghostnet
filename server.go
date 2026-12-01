@@ -1,0 +1,121 @@
+package main
+
+import (
+	"bufio"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"sync"
+
+	"github.com/ziranviperis/ghostnet/internal/protocol"
+)
+
+// msgHandler 在收到一条入站消息时被调用。参数是消息来源与已解码的消息。
+type msgHandler func(from net.Addr, m protocol.Message)
+
+// server 是入站连接的管理者：并发接受外部连接，每条连接一个 goroutine。
+//
+// 并发是必须的：发现层可以同时看到多个节点，串行处理会让第二个对端一直排队，
+// 而且一个阻塞不发的对端会把整台机器拖死。
+type server struct {
+	ln        net.Listener
+	onMsg     msgHandler
+	serveDone chan struct{}
+
+	mu    sync.Mutex
+	conns map[net.Conn]struct{}
+	wg    sync.WaitGroup
+}
+
+// newServer 用已建好的 listener 构造 server。onMsg 可以为 nil。
+func newServer(ln net.Listener, onMsg msgHandler) *server {
+	return &server{
+		ln:        ln,
+		onMsg:     onMsg,
+		serveDone: make(chan struct{}),
+		conns:     make(map[net.Conn]struct{}),
+	}
+}
+
+// serve 接受连接直到 listener 被关闭，正常关闭时返回 nil。
+//
+// 返回前会 close(serveDone)：shutdown 靠它确认"不会再有新连接被登记"，
+// 从而避免 WaitGroup 的 Add 与 Wait 并发——那是 sync.WaitGroup 文档明确禁止的用法。
+func (s *server) serve() error {
+	defer close(s.serveDone)
+
+	for {
+		conn, err := s.ln.Accept()
+		if err != nil {
+			// 关闭 listener 会让 Accept 返回 net.ErrClosed，属于正常收尾。
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
+			return fmt.Errorf("accept: %w", err)
+		}
+
+		s.mu.Lock()
+		s.conns[conn] = struct{}{}
+		s.mu.Unlock()
+
+		s.wg.Add(1)
+		go func(conn net.Conn) {
+			defer s.wg.Done()
+			s.handle(conn)
+		}(conn)
+	}
+}
+
+// handle 在一条连接上循环读取消息，直到对端断开或连接被关闭。
+//
+// 连接由本函数负责关闭，并在关闭后从登记表中注销；shutdown 靠这张表把阻塞在
+// 读上的连接踢醒。
+func (s *server) handle(conn net.Conn) {
+	defer func() {
+		_ = conn.Close()
+		s.mu.Lock()
+		delete(s.conns, conn)
+		s.mu.Unlock()
+	}()
+
+	slog.Info("peer connected", "addr", conn.RemoteAddr())
+
+	reader := bufio.NewReader(conn)
+	for {
+		m, err := protocol.ReadMessage(reader)
+		if err != nil {
+			switch {
+			case errors.Is(err, io.EOF):
+				slog.Info("peer disconnected", "addr", conn.RemoteAddr())
+			case errors.Is(err, net.ErrClosed):
+				// shutdown 主动关掉的连接，不是故障。
+			default:
+				slog.Warn("read failed", "addr", conn.RemoteAddr(), "err", err)
+			}
+			return
+		}
+		if s.onMsg != nil {
+			s.onMsg(conn.RemoteAddr(), m)
+		}
+	}
+}
+
+// shutdown 停止接受新连接、关闭所有已建立的连接，并等待处理 goroutine 退出。
+//
+// 顺序关键：先关 listener 让 Accept 返回，再等 serve 退出（此后不会再有连接被登记），
+// 然后关掉每条连接把阻塞在读上的 handle 踢醒，最后等全部 goroutine 结束。
+// 反过来做会死锁——wg.Wait 会永远等那些还卡在 ReadMessage 上的 goroutine。
+func (s *server) shutdown() {
+	_ = s.ln.Close()
+	<-s.serveDone
+
+	s.mu.Lock()
+	for conn := range s.conns {
+		_ = conn.Close()
+	}
+	s.mu.Unlock()
+
+	s.wg.Wait()
+}
