@@ -2,13 +2,13 @@ package main
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"os"
-	"strings"
 )
 
 const defaultAddr = "127.0.0.1:9000"
@@ -33,7 +33,17 @@ func handleConn(conn net.Conn) {
 		line, err := reader.ReadString('\n')
 
 		if line != "" {
-			slog.Info("received", "addr", conn.RemoteAddr(), "msg", strings.TrimSpace(line))
+			var m Message
+			if err := json.Unmarshal([]byte(line), &m); err != nil {
+				slog.Warn("failed to unmarshal message", "addr", conn.RemoteAddr(), "err", err)
+			} else {
+				slog.Info("received message",
+					"addr", conn.RemoteAddr(),
+					"type", m.Type,
+					"peer", m.From,
+					"body", m.Body,
+				)
+			}
 		}
 
 		if err != nil {
@@ -80,18 +90,7 @@ func Dial() {
 	}
 	defer conn.Close()
 
-	_, err = conn.Write([]byte("the first\n"))
-	if err != nil {
-		slog.Error("write failed", "addr", addr, "err", err)
-		return
-	}
-	_, err = conn.Write([]byte("the second\n"))
-	if err != nil {
-		slog.Error("write failed", "addr", addr, "err", err)
-		return
-	}
-	_, err = conn.Write([]byte("the third\n"))
-	if err != nil {
+	if err := writerMessage(conn, Message{Type: "greeting", From: "client", Body: "Hello, server!"}); err != nil {
 		slog.Error("write failed", "addr", addr, "err", err)
 		return
 	}
