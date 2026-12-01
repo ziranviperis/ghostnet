@@ -56,32 +56,52 @@ func TestNewAnnounce(t *testing.T) {
 	}
 }
 
+// TestNewAnnounceDoesNotValidate 记录一条有意为之的契约：构造函数只负责填派生字段，
+// 不做校验。非法参数（端口为 0、名字超长）要到 Marshal 时才暴露，这样构造函数
+// 可以返回裸值，调用点不必处理构造错误。
+//
+// 若有人想给 NewAnnounce 加校验，应当先看到这条测试，意识到那是一个需要讨论的决定。
+func TestNewAnnounceDoesNotValidate(t *testing.T) {
+	id := newTestIdentity(t)
+	a := NewAnnounce(id, "", 0)
+
+	if a.V != Version || a.ID != id.ID() {
+		t.Fatalf("派生字段未填充: %+v", a)
+	}
+	if err := a.Validate(); err == nil {
+		t.Fatal("Validate() = nil, 期望端口 0 被拒绝")
+	}
+}
+
 // TestValidate 逐个校验项验证，并覆盖各字段的边界值。
 func TestValidate(t *testing.T) {
 	id := newTestIdentity(t)
 	valid := NewAnnounce(id, "node", 9000)
 
+	// wantErr 是期望错误信息里出现的子串；为空表示期望校验通过。
+	// 用子串而不是布尔值，是为了钉住"因为正确的原因被拒绝"：只判断 err != nil
+	// 的话，某个用例被别的原因拒绝时测试照样会绿。
 	tests := []struct {
 		name    string
 		mutate  func(a *Announce)
-		wantErr bool
+		wantErr string
 	}{
-		{name: "原样通过", mutate: nil},
-		{name: "版本为 0", mutate: func(a *Announce) { a.V = 0 }, wantErr: true},
-		{name: "版本高于当前", mutate: func(a *Announce) { a.V = Version + 1 }, wantErr: true},
-		{name: "公钥为空", mutate: func(a *Announce) { a.Pub = nil }, wantErr: true},
-		{name: "公钥短一字节", mutate: func(a *Announce) { a.Pub = a.Pub[:ed25519.PublicKeySize-1] }, wantErr: true},
-		{name: "公钥长一字节", mutate: func(a *Announce) { a.Pub = append(a.Pub, 0x00) }, wantErr: true},
-		{name: "ID 为空", mutate: func(a *Announce) { a.ID = "" }, wantErr: true},
-		{name: "ID 短一字符", mutate: func(a *Announce) { a.ID = a.ID[:len(a.ID)-1] }, wantErr: true},
-		{name: "ID 全大写", mutate: func(a *Announce) { a.ID = strings.Repeat("A", 32) }, wantErr: true},
-		{name: "ID 含非十六进制字符", mutate: func(a *Announce) { a.ID = strings.Repeat("g", 32) }, wantErr: true},
-		{name: "ID 与公钥不匹配", mutate: func(a *Announce) { a.ID = flipHexBit(a.ID) }, wantErr: true},
-		{name: "端口为 0", mutate: func(a *Announce) { a.Port = 0 }, wantErr: true},
+		{name: "原样通过"},
+		{name: "版本为 0", mutate: func(a *Announce) { a.V = 0 }, wantErr: "unsupported version"},
+		{name: "版本高于当前", mutate: func(a *Announce) { a.V = Version + 1 }, wantErr: "unsupported version"},
+		{name: "公钥为空", mutate: func(a *Announce) { a.Pub = nil }, wantErr: "invalid public key size"},
+		{name: "公钥短一字节", mutate: func(a *Announce) { a.Pub = a.Pub[:ed25519.PublicKeySize-1] }, wantErr: "invalid public key size"},
+		{name: "公钥长一字节", mutate: func(a *Announce) { a.Pub = append(a.Pub, 0x00) }, wantErr: "invalid public key size"},
+		{name: "ID 为空", mutate: func(a *Announce) { a.ID = "" }, wantErr: "invalid id"},
+		{name: "ID 短一字符", mutate: func(a *Announce) { a.ID = a.ID[:len(a.ID)-1] }, wantErr: "invalid id"},
+		{name: "ID 全大写", mutate: func(a *Announce) { a.ID = strings.Repeat("A", 32) }, wantErr: "invalid id"},
+		{name: "ID 含非十六进制字符", mutate: func(a *Announce) { a.ID = strings.Repeat("g", 32) }, wantErr: "invalid id"},
+		{name: "ID 与公钥不匹配", mutate: func(a *Announce) { a.ID = flipHexBit(a.ID) }, wantErr: "does not match public key"},
+		{name: "端口为 0", mutate: func(a *Announce) { a.Port = 0 }, wantErr: "port must not be 0"},
 		{name: "端口取最大值", mutate: func(a *Announce) { a.Port = 65535 }},
 		{name: "名字为空", mutate: func(a *Announce) { a.Name = "" }},
 		{name: "名字恰好 MaxNameLen", mutate: func(a *Announce) { a.Name = strings.Repeat("a", MaxNameLen) }},
-		{name: "名字超过 MaxNameLen 一字节", mutate: func(a *Announce) { a.Name = strings.Repeat("a", MaxNameLen+1) }, wantErr: true},
+		{name: "名字超过 MaxNameLen 一字节", mutate: func(a *Announce) { a.Name = strings.Repeat("a", MaxNameLen+1) }, wantErr: "name too long"},
 	}
 
 	for _, tc := range tests {
@@ -91,8 +111,18 @@ func TestValidate(t *testing.T) {
 				tc.mutate(&a)
 			}
 			err := a.Validate()
-			if (err != nil) != tc.wantErr {
-				t.Fatalf("Validate() = %v, wantErr %v", err, tc.wantErr)
+
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("Validate() = %v, want nil", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("Validate() = nil, want an error containing %q", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Errorf("Validate() = %q, want an error containing %q", err, tc.wantErr)
 			}
 		})
 	}
@@ -125,6 +155,17 @@ func TestMarshalUnmarshalRoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(again, b) {
 		t.Errorf("re-encoded bytes differ:\n got %s\nwant %s", again, b)
+	}
+}
+
+// TestMarshalRejectsInvalid 验证 Marshal 把 Validate 的错误透出来，不会编码非法报文。
+func TestMarshalRejectsInvalid(t *testing.T) {
+	id := newTestIdentity(t)
+	a := NewAnnounce(id, "node", 9000)
+	a.Port = 0
+
+	if _, err := Marshal(a); err == nil {
+		t.Fatal("Marshal() = nil error, 期望拒绝端口为 0 的报文")
 	}
 }
 
