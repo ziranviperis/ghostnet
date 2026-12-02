@@ -26,11 +26,11 @@ const usageText = `GHostNet —— 零配置的局域网 P2P 聊天工具
 用法:
   ghostnet [--参数]
 
-第一次运行会问一次用户名，之后一律从配置读。想改名就带上 --name。
+第一次运行会问一次用户名，之后一律从配置读。改名用 --name。
 端口也来自配置文件。
 
 参数:
-  --name          启动时重新询问用户名（界面里改不了名字，这是唯一的入口）
+  --name [名字]   重新设置用户名：不带值就弹出来问，带上值就直接用
   --headless      强制行式 REPL（stdin 不是终端时会自动降级，无需手动指定）
   --debug         输出 Debug 级日志，包含每轮广播的细节
   --no-history    不把聊天记录与手动节点写入磁盘（连目录都不会创建）
@@ -38,11 +38,16 @@ const usageText = `GHostNet —— 零配置的局域网 P2P 聊天工具
 
 // options 是命令行解析出来的开关。
 type options struct {
-	// promptName 是 --name：启动时重新问一次用户名。
+	// name 是 --name 带着的值：直接用这个，不问。
+	//
+	// 界面里没有改名的地方，而管道、服务、脚本里也没有人能回答提问，所以给
+	// 出一个不必提问的写法。这是 --name 的两种形态里"有值"的那一种。
+	name string
+
+	// promptName 是 --name 不带值：启动时重新问一次用户名。
 	//
 	// 名字存在配置文件里，而界面里没有改名的地方——不带这个开关，改名字的唯一
-	// 办法是手动编辑 config.json。它是个开关而不是取值参数，因为"改成一个
-	// 名字"不是这里要做的事，重新问一次才是：名字的价值在于它是人自己起的。
+	// 办法是手动编辑 config.json。
 	promptName bool
 
 	// headless 强制使用行式 REPL。默认情况下 stdin 不是终端时也会自动降级，
@@ -59,6 +64,42 @@ type options struct {
 	noHistory bool
 }
 
+// nameFlag 是那个"可以带值、也可以不带值"的参数名。
+const nameFlag = "name"
+
+// splitNameFlag 把 --name（可带值）从参数里拆出来，返回剩下的参数。
+//
+// 为什么要自己做这一步：flag 包只认两种参数——布尔开关自带真假，其余一律吃掉后面
+// 那一项当取值。而这里要的是第三种：有值就用值，没值也不许吞掉下一条（否则
+// `--name --debug` 会把 --debug 当成名字）。剩下的参数照样交给 flag 包解析，
+// 只有这一个参数需要特殊对待。
+//
+// 取值写成 `--name bob` 或 `--name=bob` 都可以；取值本身以 - 开头时只能用后者，
+// 因为按约定以 - 开头的那一项是下一个参数。重复出现时以最后一次为准。
+func splitNameFlag(args []string) (rest []string, given string, present bool) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+
+		switch {
+		case a == "--"+nameFlag || a == "-"+nameFlag:
+			present = true
+			given = ""
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				given = args[i+1]
+				i++
+			}
+
+		case strings.HasPrefix(a, "--"+nameFlag+"="), strings.HasPrefix(a, "-"+nameFlag+"="):
+			present = true
+			given = a[strings.IndexByte(a, '=')+1:]
+
+		default:
+			rest = append(rest, a)
+		}
+	}
+	return rest, given, present
+}
+
 // parseFlags 解析参数，并给 flag 包配上自己的用法说明。
 func parseFlags(args []string) (options, error) {
 	// -h / --help 自己处理，不走 flag 包：它以错误的形式回报帮助请求，而且会把
@@ -68,26 +109,29 @@ func parseFlags(args []string) (options, error) {
 		return options{}, flag.ErrHelp
 	}
 
+	rest, given, present := splitNameFlag(args)
+	given = strings.TrimSpace(given)
+
 	fs := flag.NewFlagSet("ghostnet", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usageText) }
 
-	promptName := fs.Bool("name", false, "启动时重新询问用户名")
 	headless := fs.Bool("headless", false, "强制使用行式 REPL")
 	debug := fs.Bool("debug", false, "输出 Debug 级日志")
 	noHistory := fs.Bool("no-history", false, "不把聊天记录与手动节点写入磁盘")
 
-	if err := fs.Parse(args); err != nil {
+	if err := fs.Parse(rest); err != nil {
 		return options{}, err
 	}
 	if fs.NArg() > 0 {
-		// 位置参数在过去是子命令，而 --name 在过去是个取值参数。两种老写法都
-		// 在这里被挡住，而不是被静默忽略——静默忽略会让人以为它生效了。
+		// 位置参数在过去是子命令。静默忽略只会让人以为它生效了。
 		return options{}, fmt.Errorf("不认识的参数 %q（用法见 ghostnet --help）", fs.Arg(0))
 	}
 
 	return options{
-		promptName: *promptName,
+		name: given,
+		// 写了 --name 却没给值，才是"重新问一次"。只给空白也按没给处理。
+		promptName: present && given == "",
 		headless:   *headless,
 		debug:      *debug,
 		noHistory:  *noHistory,
@@ -165,32 +209,39 @@ func run(args []string) error {
 	}
 
 	changed := !found
+	d := decideName(cfg.Name, opts.name, opts.promptName)
 	name := cfg.Name
-	if plan := planName(cfg.Name, opts.promptName); plan.prompt {
-		if plan.mode == nameFirstRun {
+	switch {
+	case d.prompt:
+		if d.mode == nameFirstRun {
 			// 只说明"没设置"，具体问什么交给紧接着的提示行——否则同一个信息会出现三遍。
 			boot.step("显示名称", "state", "未设置")
 		} else {
-			// --name 要重新问一次名字，没有终端就做不到。此时既不能沉默地保持
-			// 原名（用户明确要求改名），也不能编一个名字出来，只能如实报错。
+			// 要重新问一次名字，没有终端就做不到。此时既不能沉默地保持原名（用户
+			// 明确要求改名），也不能编一个名字出来，只能如实报错，并指一下另一条
+			// 没有终端也能走的路。
 			if !interactive {
-				return errors.New("--name 需要在终端里运行才能重新询问用户名；stdin 不是终端时请直接改 config.json 里的 name")
+				return errors.New("--name 不带值时要重新询问用户名，而 stdin 不是终端；请写成 --name <名字>，或直接改 config.json 里的 name")
 			}
 			boot.step("显示名称", "state", "重新设置")
 		}
 
-		fallback := plan.fallback
+		fallback := d.fallback
 		if fallback == "" {
 			fallback = defaultName(id)
 		}
-		picked, err := askName(fallback, plan.mode, interactive, os.Stdin)
+		picked, err := askName(fallback, d.mode, interactive, os.Stdin)
 		if err != nil {
 			return err
 		}
-		if picked != cfg.Name {
-			changed = true
-		}
 		name = picked
+	case d.name != "":
+		// 命令行直接给了名字：不问，也不猜，照写。
+		boot.step("显示名称", "state", "命令行指定")
+		name = d.name
+	}
+	if name != cfg.Name {
+		changed = true
 	}
 	if len(name) > discovery.MaxNameLen {
 		return fmt.Errorf("名字太长：%d 字节，上限 %d", len(name), discovery.MaxNameLen)
@@ -252,29 +303,30 @@ const (
 	nameReset
 )
 
-// namePlan 描述这次启动要不要问名字、问的时候拿什么兜底。
-type namePlan struct {
-	prompt   bool
-	fallback string // 空表示还没有名字，由调用方补上主机名
-	mode     nameMode
+// nameDecision 描述这次启动对名字做了什么：问一次、直接采用，还是什么都不做。
+type nameDecision struct {
+	prompt   bool     // 要弹设置用户名的对话
+	mode     nameMode // 对话的兜底语义
+	fallback string   // 空表示还没有名字，由调用方补上主机名
+	name     string   // 非空表示命令行直接给了名字，不问
 }
 
-// planName 决定这次启动要不要弹设置用户名的对话。
+// decideName 决定这次启动怎么处理展示名。
 //
-// 三种情况：
-//
-//   - 还没有名字：不问就没法继续，必须问；
-//   - 带上了 --name：用户明确要求重新设置。界面里改不了名字，这是唯一的入口；
-//   - 其余情况：沿用配置文件里的名字，不问也不改。
-func planName(current string, reask bool) namePlan {
+// 顺序是有讲究的：命令行给了值就直接用——管道、服务、脚本里没有人能回答提问，
+// 而这也是它们唯一的改名途径；还没名字则必须问；再下来 --name 不带值表示重新问
+// 一次；剩下的情况什么都不做，沿用配置文件里的名字。
+func decideName(current, given string, reask bool) nameDecision {
 	switch {
+	case given != "":
+		return nameDecision{name: given}
 	case current == "":
 		// 带上 --name 也没有额外效果：问名字这件事本来就要发生。
-		return namePlan{prompt: true, mode: nameFirstRun}
+		return nameDecision{prompt: true, mode: nameFirstRun}
 	case reask:
-		return namePlan{prompt: true, fallback: current, mode: nameReset}
+		return nameDecision{prompt: true, mode: nameReset, fallback: current}
 	default:
-		return namePlan{}
+		return nameDecision{}
 	}
 }
 

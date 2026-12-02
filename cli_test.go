@@ -104,30 +104,38 @@ func TestAskNameRejectsTooLong(t *testing.T) {
 	}
 }
 
-// TestPlanName 钉住"什么时候问名字"。
+// TestDecideName 钉住"什么时候问名字、什么时候直接用命令行给的"。
 //
-// 三件事必须成立：没有名字一定要问；带上 --name 也一定要问，而且兜底是当前的名字
-// （回车保持原名，而不是回落到主机名）；其余情况一个字都不问。
-func TestPlanName(t *testing.T) {
+// 优先级是有讲究的：命令行给了值就直接用，哪怕还没有名字也照样不问——管道、
+// 服务、脚本里没有人能回答提问，那是它们唯一的改名途径。
+func TestDecideName(t *testing.T) {
 	tests := []struct {
 		name     string
 		current  string
+		given    string
 		reask    bool
 		prompt   bool
+		wantName string
 		fallback string
-		wantMode nameMode
+		mode     nameMode
 	}{
-		{name: "有名字且没带开关", current: "alice", prompt: false},
-		{name: "带开关", current: "alice", reask: true, prompt: true, fallback: "alice", wantMode: nameReset},
-		{name: "还没有名字", current: "", prompt: true, wantMode: nameFirstRun},
-		{name: "还没有名字且带开关", current: "", reask: true, prompt: true, wantMode: nameFirstRun},
+		{name: "有名字且什么都没给", current: "alice"},
+		{name: "有名字且给了值", current: "alice", given: "bob", wantName: "bob"},
+		{name: "有名字且不带值", current: "alice", reask: true, prompt: true, fallback: "alice", mode: nameReset},
+		{name: "还没名字", current: "", prompt: true, mode: nameFirstRun},
+		{name: "还没名字且不带值", current: "", reask: true, prompt: true, mode: nameFirstRun},
+		{name: "还没名字但给了值", current: "", given: "bob", wantName: "bob"},
+		{name: "给了值同时又不带值", current: "alice", given: "bob", reask: true, wantName: "bob"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := planName(tt.current, tt.reask)
+			got := decideName(tt.current, tt.given, tt.reask)
 			if got.prompt != tt.prompt {
 				t.Fatalf("prompt = %v，期望 %v", got.prompt, tt.prompt)
+			}
+			if got.name != tt.wantName {
+				t.Errorf("name = %q，期望 %q", got.name, tt.wantName)
 			}
 			if !tt.prompt {
 				return
@@ -135,8 +143,54 @@ func TestPlanName(t *testing.T) {
 			if got.fallback != tt.fallback {
 				t.Errorf("兜底 = %q，期望 %q", got.fallback, tt.fallback)
 			}
-			if got.mode != tt.wantMode {
-				t.Errorf("mode = %v，期望 %v", got.mode, tt.wantMode)
+			if got.mode != tt.mode {
+				t.Errorf("mode = %v，期望 %v", got.mode, tt.mode)
+			}
+		})
+	}
+}
+
+// TestSplitNameFlag 钉住 --name 的可选取值。
+//
+// 最关键的一条是"没给值不许吞下一条"：flag 包自己的规则是取值参数一定要吃后面
+// 那一项，照那个规则 `--name --debug` 会把 --debug 当成名字，界面就再也调不出
+// debug 日志了。
+func TestSplitNameFlag(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		want    []string
+		given   string
+		present bool
+	}{
+		{name: "不带值", args: []string{"--name"}, present: true},
+		{name: "空格分隔的取值", args: []string{"--name", "bob"}, given: "bob", present: true},
+		{name: "等号写法", args: []string{"--name=bob"}, given: "bob", present: true},
+		{name: "单横线也认", args: []string{"-name", "bob"}, given: "bob", present: true},
+		{name: "取值以横线开头只能用等号", args: []string{"--name=-bob"}, given: "-bob", present: true},
+		{name: "后面跟着别的参数时不吃掉它", args: []string{"--name", "--debug"}, want: []string{"--debug"}, present: true},
+		{name: "夹在中间", args: []string{"--debug", "--name", "bob", "--headless"}, want: []string{"--debug", "--headless"}, given: "bob", present: true},
+		{name: "没写这个参数", args: []string{"--headless"}, want: []string{"--headless"}},
+		{name: "重复出现以最后一次为准", args: []string{"--name", "--name=bob"}, given: "bob", present: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rest, given, present := splitNameFlag(tt.args)
+			if present != tt.present {
+				t.Errorf("present = %v，期望 %v", present, tt.present)
+			}
+			if given != tt.given {
+				t.Errorf("取值 = %q，期望 %q", given, tt.given)
+			}
+			if len(rest) != len(tt.want) {
+				t.Fatalf("剩余参数 = %v，期望 %v", rest, tt.want)
+			}
+			for i := range rest {
+				if rest[i] != tt.want[i] {
+					t.Errorf("剩余参数 = %v，期望 %v", rest, tt.want)
+					break
+				}
 			}
 		})
 	}
@@ -144,12 +198,26 @@ func TestPlanName(t *testing.T) {
 
 // TestParseFlagsAcceptsEveryFlag 验证四个开关都能解析到该去的地方。
 func TestParseFlagsAcceptsEveryFlag(t *testing.T) {
-	got, err := parseFlags([]string{"--name", "--headless", "--debug", "--no-history"})
+	got, err := parseFlags([]string{"--name", "bob", "--headless", "--debug", "--no-history"})
 	if err != nil {
 		t.Fatalf("parseFlags: %v", err)
 	}
-	if !got.promptName || !got.headless || !got.debug || !got.noHistory {
-		t.Errorf("四个开关没有全部置位: %+v", got)
+	if got.name != "bob" {
+		t.Errorf("name = %q，期望 bob", got.name)
+	}
+	if got.promptName {
+		t.Error("带了取值就不该再要求提问")
+	}
+	if !got.headless || !got.debug || !got.noHistory {
+		t.Errorf("三个布尔开关没有全部置位: %+v", got)
+	}
+
+	bare, err := parseFlags([]string{"--name"})
+	if err != nil {
+		t.Fatalf("parseFlags: %v", err)
+	}
+	if !bare.promptName || bare.name != "" {
+		t.Errorf("--name 不带值应当要求提问，得到 %+v", bare)
 	}
 }
 
@@ -185,12 +253,11 @@ func TestParseFlagsRejectsRemovedSubcommands(t *testing.T) {
 	}
 }
 
-// TestParseFlagsNameTakesNoValue 钉住 --name 是个开关，不是取值参数。
+// TestParseFlagsRejectsStrayPositional 验证多出来的位置参数仍然被拒。
 //
-// 它的职责是"重新问一次"，不是"设成这个值"：名字的价值在于它是人自己起的。
-// 于是 "ghostnet --name alice" 里的 alice 是位置参数，会被挡下来，而不是被当成名字。
-func TestParseFlagsNameTakesNoValue(t *testing.T) {
-	if _, err := parseFlags([]string{"--name", "alice"}); err == nil {
-		t.Error("--name 后面的取值应当被当成位置参数拒绝")
+// --name 现在可以带值，但"带值"只吃一项：再多就是位置参数，照旧不许。
+func TestParseFlagsRejectsStrayPositional(t *testing.T) {
+	if _, err := parseFlags([]string{"--name", "bob", "extra"}); err == nil {
+		t.Error("多余的位置参数应当被拒绝")
 	}
 }
