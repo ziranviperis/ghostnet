@@ -65,7 +65,7 @@ func TestReadLineEmptyOnEOF(t *testing.T) {
 //
 // 跑在管道、服务或脚本里时没有人能回答提示，卡在那里等输入比用默认值糟糕得多。
 func TestAskNameFallsBackWithoutTTY(t *testing.T) {
-	got, err := askName("fallback-name", false, nil)
+	got, err := askName("fallback-name", nameFirstRun, false, nil)
 	if err != nil {
 		t.Fatalf("askName: %v", err)
 	}
@@ -76,7 +76,7 @@ func TestAskNameFallsBackWithoutTTY(t *testing.T) {
 
 // TestAskNameUsesTypedName 验证可交互时采用用户输入。
 func TestAskNameUsesTypedName(t *testing.T) {
-	got, err := askName("fallback-name", true, strings.NewReader("alice\n"))
+	got, err := askName("fallback-name", nameFirstRun, true, strings.NewReader("alice\n"))
 	if err != nil {
 		t.Fatalf("askName: %v", err)
 	}
@@ -87,7 +87,7 @@ func TestAskNameUsesTypedName(t *testing.T) {
 
 // TestAskNameEmptyInputKeepsDefault 验证直接回车时保留默认值。
 func TestAskNameEmptyInputKeepsDefault(t *testing.T) {
-	got, err := askName("fallback-name", true, strings.NewReader("\n"))
+	got, err := askName("fallback-name", nameFirstRun, true, strings.NewReader("\n"))
 	if err != nil {
 		t.Fatalf("askName: %v", err)
 	}
@@ -99,41 +99,44 @@ func TestAskNameEmptyInputKeepsDefault(t *testing.T) {
 // TestAskNameRejectsTooLong 验证超长名字被拒，而不是静默截断。
 func TestAskNameRejectsTooLong(t *testing.T) {
 	long := strings.Repeat("a", 200)
-	if _, err := askName("fallback-name", true, strings.NewReader(long+"\n")); err == nil {
+	if _, err := askName("fallback-name", nameFirstRun, true, strings.NewReader(long+"\n")); err == nil {
 		t.Error("超长名字应当报错")
 	}
 }
 
-// TestResolveName 钉住 --name 的两条规则：空值什么都不改，同值也不改。
+// TestPlanName 钉住"什么时候问名字"。
 //
-// 「同值不改」不是洁癖：它决定配置文件要不要重写。每次带着 --name 启动都重写一遍，
-// 等于每次启动都去动一次磁盘，还把 mtime 变得毫无意义。
-func TestResolveName(t *testing.T) {
+// 三件事必须成立：没有名字一定要问；带上 --name 也一定要问，而且兜底是当前的名字
+// （回车保持原名，而不是回落到主机名）；其余情况一个字都不问。
+func TestPlanName(t *testing.T) {
 	tests := []struct {
-		name      string
-		current   string
-		flagValue string
-		want      string
-		changed   bool
+		name     string
+		current  string
+		reask    bool
+		prompt   bool
+		fallback string
+		wantMode nameMode
 	}{
-		{name: "没给参数", current: "alice", flagValue: "", want: "alice"},
-		{name: "给了空串", current: "alice", flagValue: "", want: "alice"},
-		{name: "只有空白", current: "alice", flagValue: "   ", want: "alice"},
-		{name: "与当前相同", current: "alice", flagValue: "alice", want: "alice"},
-		{name: "改名", current: "alice", flagValue: "alice-pc", want: "alice-pc", changed: true},
-		{name: "首尾空白被裁", current: "alice", flagValue: "  bob  ", want: "bob", changed: true},
-		{name: "当前为空且给了名字", current: "", flagValue: "bob", want: "bob", changed: true},
-		{name: "当前为空且没给", current: "", flagValue: "", want: ""},
+		{name: "有名字且没带开关", current: "alice", prompt: false},
+		{name: "带开关", current: "alice", reask: true, prompt: true, fallback: "alice", wantMode: nameReset},
+		{name: "还没有名字", current: "", prompt: true, wantMode: nameFirstRun},
+		{name: "还没有名字且带开关", current: "", reask: true, prompt: true, wantMode: nameFirstRun},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, changed := resolveName(tt.current, tt.flagValue)
-			if got != tt.want {
-				t.Errorf("名字 = %q，期望 %q", got, tt.want)
+			got := planName(tt.current, tt.reask)
+			if got.prompt != tt.prompt {
+				t.Fatalf("prompt = %v，期望 %v", got.prompt, tt.prompt)
 			}
-			if changed != tt.changed {
-				t.Errorf("changed = %v，期望 %v", changed, tt.changed)
+			if !tt.prompt {
+				return
+			}
+			if got.fallback != tt.fallback {
+				t.Errorf("兜底 = %q，期望 %q", got.fallback, tt.fallback)
+			}
+			if got.mode != tt.wantMode {
+				t.Errorf("mode = %v，期望 %v", got.mode, tt.wantMode)
 			}
 		})
 	}
@@ -141,15 +144,12 @@ func TestResolveName(t *testing.T) {
 
 // TestParseFlagsAcceptsEveryFlag 验证四个开关都能解析到该去的地方。
 func TestParseFlagsAcceptsEveryFlag(t *testing.T) {
-	got, err := parseFlags([]string{"--name", "alice", "--headless", "--debug", "--no-history"})
+	got, err := parseFlags([]string{"--name", "--headless", "--debug", "--no-history"})
 	if err != nil {
 		t.Fatalf("parseFlags: %v", err)
 	}
-	if got.name != "alice" {
-		t.Errorf("name = %q，期望 alice", got.name)
-	}
-	if !got.headless || !got.debug || !got.noHistory {
-		t.Errorf("三个布尔开关没有全部置位: %+v", got)
+	if !got.promptName || !got.headless || !got.debug || !got.noHistory {
+		t.Errorf("四个开关没有全部置位: %+v", got)
 	}
 }
 
@@ -182,5 +182,15 @@ func TestParseFlagsRejectsRemovedSubcommands(t *testing.T) {
 				t.Errorf("%q 应当被拒绝", sub)
 			}
 		})
+	}
+}
+
+// TestParseFlagsNameTakesNoValue 钉住 --name 是个开关，不是取值参数。
+//
+// 它的职责是"重新问一次"，不是"设成这个值"：名字的价值在于它是人自己起的。
+// 于是 "ghostnet --name alice" 里的 alice 是位置参数，会被挡下来，而不是被当成名字。
+func TestParseFlagsNameTakesNoValue(t *testing.T) {
+	if _, err := parseFlags([]string{"--name", "alice"}); err == nil {
+		t.Error("--name 后面的取值应当被当成位置参数拒绝")
 	}
 }

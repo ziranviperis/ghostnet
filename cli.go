@@ -26,10 +26,11 @@ const usageText = `GHostNet —— 零配置的局域网 P2P 聊天工具
 用法:
   ghostnet [--参数]
 
-第一次运行会问一次用户名，之后一律从配置文件读。端口也来自配置文件。
+第一次运行会问一次用户名，之后一律从配置读。想改名就带上 --name。
+端口也来自配置文件。
 
 参数:
-  --name <名字>   把展示名改成这个并写回配置；留空或与当前相同则什么也不改
+  --name          启动时重新询问用户名（界面里改不了名字，这是唯一的入口）
   --headless      强制行式 REPL（stdin 不是终端时会自动降级，无需手动指定）
   --debug         输出 Debug 级日志，包含每轮广播的细节
   --no-history    不把聊天记录与手动节点写入磁盘（连目录都不会创建）
@@ -37,11 +38,12 @@ const usageText = `GHostNet —— 零配置的局域网 P2P 聊天工具
 
 // options 是命令行解析出来的开关。
 type options struct {
-	// name 为空表示"命令行没有要求改名"。
+	// promptName 是 --name：启动时重新问一次用户名。
 	//
-	// 空值不表达任何意图：名字不是端口，把它照字面写回去只会抹掉已有的名字。
-	// 所以"给了空串"与"没给这个参数"在这里是同一件事。
-	name string
+	// 名字存在配置文件里，而界面里没有改名的地方——不带这个开关，改名字的唯一
+	// 办法是手动编辑 config.json。它是个开关而不是取值参数，因为"改成一个
+	// 名字"不是这里要做的事，重新问一次才是：名字的价值在于它是人自己起的。
+	promptName bool
 
 	// headless 强制使用行式 REPL。默认情况下 stdin 不是终端时也会自动降级，
 	// 所以这个开关只在"在终端里、但想要行式交互"时才需要。
@@ -70,7 +72,7 @@ func parseFlags(args []string) (options, error) {
 	fs.SetOutput(os.Stderr)
 	fs.Usage = func() { fmt.Fprint(os.Stderr, usageText) }
 
-	name := fs.String("name", "", "把展示名改成这个并写回配置")
+	promptName := fs.Bool("name", false, "启动时重新询问用户名")
 	headless := fs.Bool("headless", false, "强制使用行式 REPL")
 	debug := fs.Bool("debug", false, "输出 Debug 级日志")
 	noHistory := fs.Bool("no-history", false, "不把聊天记录与手动节点写入磁盘")
@@ -79,15 +81,16 @@ func parseFlags(args []string) (options, error) {
 		return options{}, err
 	}
 	if fs.NArg() > 0 {
-		// 位置参数在过去是子命令。现在一个都没有了，静默忽略只会让人以为它生效了。
+		// 位置参数在过去是子命令，而 --name 在过去是个取值参数。两种老写法都
+		// 在这里被挡住，而不是被静默忽略——静默忽略会让人以为它生效了。
 		return options{}, fmt.Errorf("不认识的参数 %q（用法见 ghostnet --help）", fs.Arg(0))
 	}
 
 	return options{
-		name:      *name,
-		headless:  *headless,
-		debug:     *debug,
-		noHistory: *noHistory,
+		promptName: *promptName,
+		headless:   *headless,
+		debug:      *debug,
+		noHistory:  *noHistory,
 	}, nil
 }
 
@@ -111,8 +114,8 @@ func wantsHelp(args []string) bool {
 // 加载、加密套件是什么、端口与组播组是哪个。每一行都对应一件真的做过的事——把它们
 // 一行一行地放出来是为了让人看清启动都干了什么，而不是为了看起来热闹。
 //
-// 这里刻意没有 --port：端口是固定值，正常情况下用户不需要知道它的存在。名字也只
-// 在第一次（或显式 --name）时才有交互。
+// 这里刻意没有 --port：端口是固定值，正常情况下用户不需要知道它的存在。名字只在
+// 第一次、或者显式带上 --name 时才有交互。
 func run(args []string) error {
 	opts, err := parseFlags(args)
 	if err != nil {
@@ -162,22 +165,35 @@ func run(args []string) error {
 	}
 
 	changed := !found
-	name, renamed := resolveName(cfg.Name, opts.name)
-	if name == "" {
-		// 只说明"没设置"，具体问什么交给紧接着的提示行——否则同一个信息会出现三遍。
-		boot.step("显示名称", "state", "未设置")
-		picked, err := askName(defaultName(id), interactive, os.Stdin)
+	name := cfg.Name
+	if plan := planName(cfg.Name, opts.promptName); plan.prompt {
+		if plan.mode == nameFirstRun {
+			// 只说明"没设置"，具体问什么交给紧接着的提示行——否则同一个信息会出现三遍。
+			boot.step("显示名称", "state", "未设置")
+		} else {
+			// --name 要重新问一次名字，没有终端就做不到。此时既不能沉默地保持
+			// 原名（用户明确要求改名），也不能编一个名字出来，只能如实报错。
+			if !interactive {
+				return errors.New("--name 需要在终端里运行才能重新询问用户名；stdin 不是终端时请直接改 config.json 里的 name")
+			}
+			boot.step("显示名称", "state", "重新设置")
+		}
+
+		fallback := plan.fallback
+		if fallback == "" {
+			fallback = defaultName(id)
+		}
+		picked, err := askName(fallback, plan.mode, interactive, os.Stdin)
 		if err != nil {
 			return err
 		}
+		if picked != cfg.Name {
+			changed = true
+		}
 		name = picked
-		renamed = true
 	}
 	if len(name) > discovery.MaxNameLen {
 		return fmt.Errorf("名字太长：%d 字节，上限 %d", len(name), discovery.MaxNameLen)
-	}
-	if renamed {
-		changed = true
 	}
 	cfg.Name = name
 	boot.step("显示名称", "name", cfg.Name)
@@ -222,16 +238,44 @@ func run(args []string) error {
 	return nil
 }
 
-// resolveName 决定这次要用哪个展示名，以及配置是否需要重写。
+// nameMode 决定"直接回车"那句话用哪个动词。
+type nameMode int
+
+const (
+	// nameFirstRun 是第一次设置：回车用默认值（主机名）。
+	nameFirstRun nameMode = iota
+
+	// nameReset 是 --name 触发的重新设置：回车保持当前的名字。
+	//
+	// 两种情况的兜底完全不同，所以不能不区分：第一次没有"当前值"可言，
+	// 重新设置时当前值恰恰是最该被保留的那一个。
+	nameReset
+)
+
+// namePlan 描述这次启动要不要问名字、问的时候拿什么兜底。
+type namePlan struct {
+	prompt   bool
+	fallback string // 空表示还没有名字，由调用方补上主机名
+	mode     nameMode
+}
+
+// planName 决定这次启动要不要弹设置用户名的对话。
 //
-// 两条规则：命令行没给（空串）就沿用配置文件里的名字；给的与当前相同则什么也不做，
-// 否则每次带着 --name 启动都会重写一次配置文件。
-func resolveName(current, flagValue string) (name string, changed bool) {
-	flagValue = strings.TrimSpace(flagValue)
-	if flagValue == "" || flagValue == current {
-		return current, false
+// 三种情况：
+//
+//   - 还没有名字：不问就没法继续，必须问；
+//   - 带上了 --name：用户明确要求重新设置。界面里改不了名字，这是唯一的入口；
+//   - 其余情况：沿用配置文件里的名字，不问也不改。
+func planName(current string, reask bool) namePlan {
+	switch {
+	case current == "":
+		// 带上 --name 也没有额外效果：问名字这件事本来就要发生。
+		return namePlan{prompt: true, mode: nameFirstRun}
+	case reask:
+		return namePlan{prompt: true, fallback: current, mode: nameReset}
+	default:
+		return namePlan{}
 	}
-	return flagValue, true
 }
 
 // ensureIdentity 读取身份，没有就新建。第二个返回值表示这次是不是新建的。
@@ -259,19 +303,24 @@ func defaultName(id *identity.Identity) string {
 
 // askName 问一次展示名。
 //
-// interactive 为 false 时直接返回默认值：跑在管道、服务或脚本里时没有人能回答这个
-// 问题，卡在那里等输入比用一个默认值糟糕得多。
+// interactive 为 false 时直接返回兜底值：跑在管道、服务或脚本里时没有人能回答这个
+// 问题，卡在那里等输入比用一个默认值糟糕得多。（--name 那条路径不会走到这里：
+// 它在调用前就拒绝了没有终端的情形。）
 //
 // 是否可交互、从哪儿读都从参数进来而不是在里面摸全局 stdin——否则这个函数就没法
 // 在测试里覆盖到两条分支（测试进程的 stdin 未必不是终端）。
-func askName(fallback string, interactive bool, r io.Reader) (string, error) {
+func askName(fallback string, mode nameMode, interactive bool, r io.Reader) (string, error) {
 	if !interactive {
-		// 不在这里打日志：启动序列里的"显示名称"那一行已经把这个默认值交代清楚了，
+		// 不在这里打日志：启动序列里的"显示名称"那一行已经把这个兜底交代清楚了，
 		// 中间插一条结构化日志只会把整个输出打断。
 		return fallback, nil
 	}
 
-	fmt.Fprintf(os.Stderr, "请输入用户名（直接回车使用 %q）: ", fallback)
+	if mode == nameReset {
+		fmt.Fprintf(os.Stderr, "请输入用户名（直接回车保持 %q）: ", fallback)
+	} else {
+		fmt.Fprintf(os.Stderr, "请输入用户名（直接回车使用 %q）: ", fallback)
+	}
 
 	line, err := readLine(r)
 	if err != nil {
