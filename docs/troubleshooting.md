@@ -23,6 +23,10 @@ tail -f ~/.config/ghostnet/ghostnet.log
 | 有 `peer seen` 但 `iface=` 指向奇怪的网卡 | 出口网卡选错了 |
 | 有 `beacon: drop malformed announce` | 收到了东西，但版本或格式不匹配 |
 | 两边日志里 `id=` 相同 | 两台机器共用同一个身份，见第 4 节 |
+| 有 `handshake failed` | 知道对方在哪，但握手没通过：身份不符、版本不一致，或对面根本不是 GHostNet |
+
+> [!NOTE]
+> `handshake failed` 只在 Debug 级别输出。节点能互相发现、消息却一直发不出去时，几乎都是这一条——先按第 0 节打开 `--debug` 再看。
 
 ---
 
