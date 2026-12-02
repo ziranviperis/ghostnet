@@ -114,9 +114,9 @@ func TestUnknownCommand(t *testing.T) {
 	m := testModel(100, 30, samplePeer(idA, "alpha"))
 
 	sent := false
-	m.deps.Send = func(peer.Peer, string) error {
+	m.deps.Send = func(peer.Peer, string) (peer.Reach, error) {
 		sent = true
-		return nil
+		return peer.Reach{}, nil
 	}
 
 	m.input.SetValue("/whatever")

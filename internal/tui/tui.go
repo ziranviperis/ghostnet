@@ -22,18 +22,20 @@ import (
 )
 
 // IncomingMsg 是一条收到的消息。展示用的名字由界面自己从节点表反查，网络层
-// 只负责把 PeerID 和正文送进来。
+// 只负责把 PeerID、正文和这次会话的地址送进来。
 type IncomingMsg struct {
 	FromID string
 	Body   string
+	Reach  peer.Reach
 }
 
 // sentMsg 是一次发送的结果，由 tea.Cmd 在后台完成后回投。
 type sentMsg struct {
-	toID string
-	body string
-	at   time.Time
-	err  error
+	toID  string
+	body  string
+	at    time.Time
+	reach peer.Reach
+	err   error
 }
 
 // connectedMsg 是一次手动连接的结果，由 tea.Cmd 在后台完成后回投。
@@ -55,7 +57,8 @@ type chatEntry struct {
 	fromID  string // 对端 PeerID；自己发的为空
 	self    bool
 	body    string
-	failure bool // 这一行是发送失败的提示，不是真正的消息
+	failure bool       // 这一行是发送失败的提示，不是真正的消息
+	reach   peer.Reach // 这条消息实际走的是哪个地址
 }
 
 // node 是左栏的一行：节点本身 + 它此刻在线与否 + 未读条数。
@@ -102,7 +105,7 @@ type Deps struct {
 	// Send 把一条消息投递给目标节点。拨号、超时、加密握手都在这个函数里，界面只
 	// 负责把返回的错误变成一行提示——它不碰 net.Dial，也不碰 internal/secure。
 	// 调用发生在 tea.Cmd 的 goroutine 里，因此允许阻塞。
-	Send func(to peer.Peer, body string) error
+	Send func(to peer.Peer, body string) (peer.Reach, error)
 
 	// Connect 做一次手动连接：拨地址、握手、把对端登记进节点表，返回登记后的节点。
 	// 同样在 tea.Cmd 里执行，界面不会被一次连接超时卡住。
@@ -153,7 +156,9 @@ func New(d Deps) Model {
 	// 没配。兜底成返回错误的实现，让"缺配置"表现为状态栏上的一行提示，而不是
 	// 一次事后难以定位的崩溃。
 	if d.Send == nil {
-		d.Send = func(peer.Peer, string) error { return errors.New("发送功能未初始化") }
+		d.Send = func(peer.Peer, string) (peer.Reach, error) {
+			return peer.Reach{}, errors.New("发送功能未初始化")
+		}
 	}
 	if d.Connect == nil {
 		d.Connect = func(string) (peer.Peer, error) { return peer.Peer{}, errors.New("手动连接未初始化") }
@@ -233,7 +238,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if cur, ok := m.selected(); !ok || cur.peer.ID != msg.FromID {
 			m.unread[msg.FromID]++
 		}
-		m.appendChat(msg.FromID, chatEntry{at: time.Now(), fromID: msg.FromID, body: msg.Body})
+		m.appendChat(msg.FromID, chatEntry{at: time.Now(), fromID: msg.FromID, body: msg.Body, reach: msg.Reach})
 		m.refresh()
 		return m, waitIncoming(m.deps.Inbox)
 
@@ -242,8 +247,12 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.appendChat(msg.toID, chatEntry{at: msg.at, body: "发送失败：" + msg.err.Error(), failure: true})
 			m.setStatus("发送失败："+msg.err.Error(), statusErr)
 		} else {
-			m.appendChat(msg.toID, chatEntry{at: msg.at, self: true, body: msg.body})
-			m.setStatus("已发送", statusOK)
+			m.appendChat(msg.toID, chatEntry{at: msg.at, self: true, body: msg.body, reach: msg.reach})
+			status := "已发送"
+			if addr := msg.reach.Actual.Addr; addr != "" {
+				status += " · " + addr
+			}
+			m.setStatus(status, statusOK)
 		}
 		return m, nil
 
@@ -401,8 +410,8 @@ func (m Model) send() (tea.Model, tea.Cmd) {
 	// tea.Cmd，让阻塞发生在事件循环之外。先取出函数值，避免闭包拖住整个 Model。
 	send := m.deps.Send
 	return m, func() tea.Msg {
-		err := send(target, text)
-		return sentMsg{toID: target.ID, body: text, at: at, err: err}
+		reach, err := send(target, text)
+		return sentMsg{toID: target.ID, body: text, at: at, reach: reach, err: err}
 	}
 }
 

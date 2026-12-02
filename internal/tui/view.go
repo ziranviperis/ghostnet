@@ -458,10 +458,23 @@ func entryLines(e chatEntry, sender string, prev time.Time, w int, first bool) [
 
 	// 名字与时间同占一行，名字在前。留 2 列给它们之间的空格。
 	label = truncate(label, max(0, w-lipgloss.Width(stamp)-3))
-	out = append(out, vline{segs: []seg{
+	segs := []seg{
 		{text: " " + label, style: labelStyle},
 		{text: "  " + stamp, style: stylePanel.Foreground(colFaint)},
-	}})
+	}
+
+	// 这次消息实际走的地址。vline 的 segs 分支只补齐不截断，撑出去会把整行挤歪，
+	// 所以这里必须先按剩余列宽裁好。
+	if addrLabel := e.reach.Label(e.self); addrLabel != "" {
+		used := lipgloss.Width(" "+label) + lipgloss.Width("  "+stamp)
+		if room := w - used - 2; room > 0 {
+			segs = append(segs, seg{
+				text:  "  " + truncate(addrLabel, room),
+				style: stylePanel.Foreground(colFaint),
+			})
+		}
+	}
+	out = append(out, vline{segs: segs})
 
 	if e.failure {
 		for _, part := range wrap(e.body, w-2) {

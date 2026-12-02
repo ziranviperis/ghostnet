@@ -38,7 +38,7 @@ func ListenOn(id *identity.Identity, addr string) error {
 		return err
 	}
 
-	srv := newServer(ln, id, secure.Profile{}, func(_ net.Addr, m protocol.Message) {
+	srv := newServer(ln, id, secure.Profile{}, func(_ peer.Reach, m protocol.Message) {
 		// 正文不进日志：加密只保护线路，日志里躺着明文等于白干。
 		slog.Info("received message", "type", m.Type, "peer", m.From, "bytes", len(m.Body))
 	})
@@ -214,7 +214,7 @@ const inboxSize = 64
 //
 // 打包传递是因为它们会一起增长：发送、手动连接，将来还会有档案与已验证状态。
 type uiDeps struct {
-	send    func(peer.Peer, string) error
+	send    func(peer.Peer, string) (peer.Reach, error)
 	connect func(string) (peer.Peer, error)
 }
 
@@ -228,9 +228,9 @@ func startTUI(ctx context.Context, cancel context.CancelFunc, cfg daemonConfig, 
 	restore := redirectLogsToConfigFile()
 
 	inbox := make(chan tui.IncomingMsg, inboxSize)
-	srv.onMsg = func(_ net.Addr, m protocol.Message) {
+	srv.onMsg = func(r peer.Reach, m protocol.Message) {
 		select {
-		case inbox <- tui.IncomingMsg{FromID: m.From, Body: m.Body}:
+		case inbox <- tui.IncomingMsg{FromID: m.From, Body: m.Body, Reach: r}:
 		default:
 			// 界面处理不过来时丢消息，而不是反压网络层——让 UI 拖住网络层，
 			// 会把整条连接甚至整轮发现的处理一起卡死。

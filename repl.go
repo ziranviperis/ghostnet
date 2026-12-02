@@ -5,7 +5,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"os"
 	"strings"
 	"sync"
@@ -39,9 +38,9 @@ func stdinIsTTY() bool {
 type repl struct {
 	store   *peer.Store
 	me      *identity.Identity
-	quit    func()                                // 请求整体停止（/quit 用它取消 ctx）
-	sendFn  func(to peer.Peer, body string) error // 拨号并投递，REPL 不碰 net.Dial
-	connect func(addr string) (peer.Peer, error)  // 手动连接，同样不碰 net.Dial
+	quit    func()                                              // 请求整体停止（/quit 用它取消 ctx）
+	sendFn  func(to peer.Peer, body string) (peer.Reach, error) // 拨号并投递，REPL 不碰 net.Dial
+	connect func(addr string) (peer.Peer, error)                // 手动连接，同样不碰 net.Dial
 
 	// out 是唯一的输出目标，nil 表示 os.Stdout。只有测试会设置它，
 	// 用来把输出接走做断言；生产路径保持 nil。
@@ -63,14 +62,20 @@ func (r *repl) printLine(a ...any) {
 }
 
 // onMessage 打印一条入站消息。作为 server 的回调，在连接 goroutine 里被调用。
-func (r *repl) onMessage(from net.Addr, m protocol.Message) {
+//
+// 行尾带上这次会话的地址：入站方向能看到的是 socket 层的临时源端口，以及对端自报的
+// 监听地址——两者分开展示，因为后者只是声明，不是证明。
+func (r *repl) onMessage(reach peer.Reach, m protocol.Message) {
 	name := r.displayName(m.From)
-	if m.Type == protocol.TypeChat {
-		r.printLine(fmt.Sprintf("%s: %s", name, m.Body))
-		return
+	line := fmt.Sprintf("%s: %s", name, m.Body)
+	if m.Type != protocol.TypeChat {
+		// 非 chat 类型（比如早期的 greeting 演示）也照常显示，但标出类型便于区分。
+		line = fmt.Sprintf("%s [%s] %s", name, m.Type, m.Body)
 	}
-	// 非 chat 类型（比如早期的 greeting 演示）也照常显示，但标出类型便于区分。
-	r.printLine(fmt.Sprintf("%s [%s] %s", name, m.Type, m.Body))
+	if label := reach.Label(false); label != "" {
+		line += "    " + label
+	}
+	r.printLine(line)
 }
 
 // displayName 把 PeerID 映射成可读名字。查不到时退回 ID 短形式。
@@ -288,7 +293,8 @@ func (r *repl) deliver(target peer.Peer, text string) {
 		return
 	}
 
-	if err := r.sendFn(target, text); err != nil {
+	reach, err := r.sendFn(target, text)
+	if err != nil {
 		r.printLine(fmt.Sprintf("发送失败：%v", err))
 		return
 	}
@@ -297,5 +303,9 @@ func (r *repl) deliver(target peer.Peer, text string) {
 	if name == "" {
 		name = identity.ShortID(target.ID)
 	}
-	r.printLine(fmt.Sprintf("-> %s: %s", name, text))
+	line := fmt.Sprintf("-> %s: %s", name, text)
+	if label := reach.Label(true); label != "" {
+		line += "    " + label
+	}
+	r.printLine(line)
 }

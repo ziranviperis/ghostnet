@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ziranviperis/ghostnet/internal/identity"
+	"github.com/ziranviperis/ghostnet/internal/peer"
 	"github.com/ziranviperis/ghostnet/internal/protocol"
 	"github.com/ziranviperis/ghostnet/internal/secure"
 	"github.com/ziranviperis/ghostnet/internal/transport"
@@ -19,7 +20,7 @@ import (
 //
 // m.From 由本文件在认证之后填入会话证实的 PeerID，不是线路上送来的值——这是
 // 加密之后"再没有可以伪造的字段"的落点。
-type msgHandler func(from net.Addr, m protocol.Message)
+type msgHandler func(r peer.Reach, m protocol.Message)
 
 // defaultIdleTimeout 是一条已认证连接允许的最长静默时间。
 //
@@ -106,6 +107,12 @@ func (s *server) handle(conn net.Conn) {
 		slog.Debug("handshake failed", "addr", conn.RemoteAddr(), "err", err)
 		return
 	}
+	// 入站方向只看得到 socket 层的对端源地址（临时端口），所以实际地址与对端自报的
+	// 监听地址必须分开带出去，由界面决定怎么呈现。
+	reach := peer.Reach{
+		Actual:   endpointFromAddr(conn.RemoteAddr()),
+		Declared: endpointsFromProfile(sc.PeerProfile()),
+	}
 	slog.Info("peer authenticated", "addr", conn.RemoteAddr(), "peer", sc.PeerID())
 
 	for {
@@ -137,7 +144,7 @@ func (s *server) handle(conn net.Conn) {
 		}
 
 		if s.onMsg != nil {
-			s.onMsg(conn.RemoteAddr(), protocol.Message{
+			s.onMsg(reach, protocol.Message{
 				Type: protocol.Type(typ),
 				// 身份取自会话，不取自报文。报文里根本没有这个字段。
 				From: sc.PeerID(),

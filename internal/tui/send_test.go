@@ -19,9 +19,9 @@ func TestSendGoesThroughInjectedFunc(t *testing.T) {
 
 	var gotTo peer.Peer
 	var gotBody string
-	m.deps.Send = func(to peer.Peer, body string) error {
+	m.deps.Send = func(to peer.Peer, body string) (peer.Reach, error) {
 		gotTo, gotBody = to, body
-		return nil
+		return peer.Reach{}, nil
 	}
 
 	m.input.SetValue("你好")
@@ -62,8 +62,8 @@ func TestSendGoesThroughInjectedFunc(t *testing.T) {
 // 会话里留下一行失败标记。
 func TestSendFailureBecomesStatusLine(t *testing.T) {
 	m := testModel(100, 30, samplePeer(idA, "alpha"))
-	m.deps.Send = func(peer.Peer, string) error {
-		return errors.New("连不上 172.16.181.165:9101（connection refused）")
+	m.deps.Send = func(peer.Peer, string) (peer.Reach, error) {
+		return peer.Reach{}, errors.New("连不上 172.16.181.165:9101（connection refused）")
 	}
 
 	m.input.SetValue("hi")

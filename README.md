@@ -133,6 +133,8 @@ stdin 不是终端（管道、重定向、服务环境）时自动启用：
 | 消息 | TCP 短连接，每条消息一次投递；AES-256-GCM 加密，长度前缀分帧 |
 | 终端界面 | [bubbletea](https://github.com/charmbracelet/bubbletea) + [lipgloss](https://github.com/charmbracelet/lipgloss) |
 
+每条消息的行尾都会标出这次会话**实际使用的地址**：出站是你拨通的那一个，入站是对方的临时源端口，后面再附上它在档案里自报的监听地址。两者分开显示——前者是观测，后者只是声明。
+
 ### 本地文件
 
 | 平台 | 路径 |

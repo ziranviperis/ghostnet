@@ -6,6 +6,8 @@ import (
 	"testing"
 
 	"github.com/ziranviperis/ghostnet/internal/peer"
+	"github.com/ziranviperis/ghostnet/internal/protocol"
+	"github.com/ziranviperis/ghostnet/internal/transport"
 )
 
 // TestDeliverWithoutSendFuncReportsInsteadOfPanicking 验证漏设 sendFn 时给出提示
@@ -39,9 +41,9 @@ func TestDeliverGoesThroughInjectedFunc(t *testing.T) {
 	r := &repl{
 		store: peer.NewStore(),
 		out:   &buf,
-		sendFn: func(to peer.Peer, body string) error {
+		sendFn: func(to peer.Peer, body string) (peer.Reach, error) {
 			gotTo, gotBody = to, body
-			return nil
+			return peer.Reach{}, nil
 		},
 	}
 
@@ -65,7 +67,7 @@ func TestDeliverWithoutNameFallsBackToShortID(t *testing.T) {
 	r := &repl{
 		store:  peer.NewStore(),
 		out:    &buf,
-		sendFn: func(peer.Peer, string) error { return nil },
+		sendFn: func(peer.Peer, string) (peer.Reach, error) { return peer.Reach{}, nil },
 	}
 
 	id := "0123456789abcdef0123456789abcdef"
@@ -73,5 +75,43 @@ func TestDeliverWithoutNameFallsBackToShortID(t *testing.T) {
 
 	if want := "-> 01234567: hi"; !strings.Contains(buf.String(), want) {
 		t.Errorf("输出是 %q，应当包含 %q", buf.String(), want)
+	}
+}
+
+// TestOnMessageShowsSessionAddress 验证 REPL 打出来的入站消息带上会话地址，
+// 且「实际接入的 socket 地址」与「对端自报的监听地址」分开呈现。
+func TestOnMessageShowsSessionAddress(t *testing.T) {
+	var buf bytes.Buffer
+	r := &repl{store: peer.NewStore(), me: testIdentity(t), out: &buf}
+
+	r.onMessage(peer.Reach{
+		Actual:   transport.Endpoint{Network: transport.NetworkTCP, Addr: "172.16.181.165:60218"},
+		Declared: []transport.Endpoint{{Network: transport.NetworkTCP, Addr: "172.16.181.165:9101"}},
+	}, protocol.Message{Type: protocol.TypeChat, From: "abcdef0123456789abcdef0123456789", Body: "hi"})
+
+	got := buf.String()
+	for _, want := range []string{"60218", "声明", "9101", "hi"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("输出 %q 里应当出现 %q", got, want)
+		}
+	}
+}
+
+// TestDeliverShowsUsedAddress 验证发送成功时把实际使用的地址打印出来。
+func TestDeliverShowsUsedAddress(t *testing.T) {
+	var buf bytes.Buffer
+	r := &repl{
+		store: peer.NewStore(),
+		me:    testIdentity(t),
+		out:   &buf,
+		sendFn: func(peer.Peer, string) (peer.Reach, error) {
+			return peer.Reach{Actual: transport.Endpoint{Network: transport.NetworkTCP, Addr: "10.0.0.1:9000"}}, nil
+		},
+	}
+
+	r.deliver(peer.Peer{ID: "abc", Name: "alpha"}, "hi")
+
+	if got := buf.String(); !strings.Contains(got, "10.0.0.1:9000") {
+		t.Errorf("输出 %q 应当带上实际使用的地址", got)
 	}
 }

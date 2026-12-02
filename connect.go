@@ -98,6 +98,26 @@ func parseConnectAddr(s string) (transport.Endpoint, error) {
 	return ep, nil
 }
 
+// endpointFromAddr 把 socket 地址转成 Endpoint。
+func endpointFromAddr(a net.Addr) transport.Endpoint {
+	if a == nil {
+		return transport.Endpoint{}
+	}
+	return transport.Endpoint{Network: transport.NetworkTCP, Addr: a.String()}
+}
+
+// endpointsFromProfile 把对端自报的档案地址转成 Endpoint 列表。
+//
+// 这些地址只是对端的声明，不代表它此刻真的在听——单独存放、单独展示，不和实际连上
+// 的地址混在一起。
+func endpointsFromProfile(p secure.Profile) []transport.Endpoint {
+	out := make([]transport.Endpoint, 0, len(p.Endpoints))
+	for _, ep := range p.Endpoints {
+		out = append(out, transport.Endpoint{Network: ep.Network, Addr: ep.Addr})
+	}
+	return out
+}
+
 // localProfile 构造本端随握手发出的档案。
 //
 // 地址取自本机可用的组播网卡：对手动连接来说，这是对端唯一能拿到的"我该往哪儿连

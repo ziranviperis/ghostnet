@@ -79,7 +79,7 @@ func TestSenderWritesChatFrame(t *testing.T) {
 	}()
 
 	to := peerAt(serverID.ID(), "alpha", ln.Addr().String())
-	if err := newSender(clientID, secure.Profile{}).Send(to, "hello 世界"); err != nil {
+	if _, err := newSender(clientID, secure.Profile{}).Send(to, "hello 世界"); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 
@@ -123,7 +123,7 @@ func TestSenderRejectsWrongPeerIdentity(t *testing.T) {
 	}()
 
 	to := peerAt(expectedID.ID(), "alpha", ln.Addr().String())
-	err = newSender(clientID, secure.Profile{}).Send(to, "hi")
+	_, err = newSender(clientID, secure.Profile{}).Send(to, "hi")
 	if err == nil {
 		t.Fatal("对端身份不符时投递应当失败")
 	}
@@ -147,7 +147,7 @@ func TestSenderReportsUnreachable(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	err = newSender(me, secure.Profile{}).Send(peerAt("peer", "", addr), "hi")
+	_, err = newSender(me, secure.Profile{}).Send(peerAt("peer", "", addr), "hi")
 	if err == nil {
 		t.Fatal("往一个没有监听的地址发送应当失败")
 	}
@@ -299,7 +299,7 @@ func TestSendTriesNextAddressWhenFirstIsDead(t *testing.T) {
 	}()
 
 	to := peerWithAddrs(serverID.ID(), deadAddr, live.Addr().String())
-	if err := newSender(clientID, secure.Profile{}).Send(to, "second-address-works"); err != nil {
+	if _, err := newSender(clientID, secure.Profile{}).Send(to, "second-address-works"); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 
@@ -320,7 +320,7 @@ func TestSendFailsFastWhenAllAddressesJustFailed(t *testing.T) {
 	to := peerWithAddrs("peer", "10.255.255.1:9000")
 	s.recordFailure(to.Endpoints[0].Key())
 
-	err := s.Send(to, "hi")
+	_, err := s.Send(to, "hi")
 	if err == nil {
 		t.Fatal("全部地址都在冷却里时应当失败")
 	}
@@ -332,7 +332,7 @@ func TestSendFailsFastWhenAllAddressesJustFailed(t *testing.T) {
 // TestSendWithoutAddress 验证没有地址时不 panic，而是给出明确错误。
 func TestSendWithoutAddress(t *testing.T) {
 	s := newSender(testIdentity(t), secure.Profile{})
-	if err := s.Send(peer.Peer{ID: "peer"}, "hi"); err == nil {
+	if _, err := s.Send(peer.Peer{ID: "peer"}, "hi"); err == nil {
 		t.Fatal("没有地址时发送应当失败")
 	}
 }
