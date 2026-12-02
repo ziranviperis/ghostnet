@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -19,8 +18,9 @@ import (
 
 // runStart 是 start 子命令的实现：先把「我是谁」弄清楚并落盘，再进界面。
 //
-// 所有日志都发生在全屏界面接管终端之前，所以会直接出现在命令行上——用户能看见身份
-// 是不是新建的、配置从哪儿读的、用的什么端口。
+// 整个过程在进入全屏界面之前把每一步打印在命令行上：配置从哪儿读、身份是新建还是
+// 加载、加密套件是什么、端口与组播组是哪个。每一行都对应一件真的做过的事——把它们
+// 一行一行地放出来是为了让人看清启动都干了什么，而不是为了看起来热闹。
 //
 // 这里刻意没有 --port：端口是固定值，正常情况下用户不需要知道它的存在。名字也只
 // 在第一次（或显式 --name）时才有交互。
@@ -35,60 +35,78 @@ func runStart(args []string) error {
 		return err
 	}
 
+	interactive := stdinIsTTY()
+	boot := newBootOut(os.Stderr, interactive)
+	boot.banner()
+	boot.line("构建信息", buildDesc())
+
 	dir, err := identity.ConfigDir()
 	if err != nil {
 		return fmt.Errorf("定位配置目录: %w", err)
 	}
-	slog.Info("配置目录", "path", dir)
 
 	id, created, err := ensureIdentity(dir)
 	if err != nil {
 		return err
 	}
-	if created {
-		slog.Info("身份已生成", "id", id.ID())
-	} else {
-		slog.Info("身份已加载", "id", id.ID())
-	}
+	boot.line("身份密钥", identityDesc(id, created))
+	boot.line("加密套件", "X25519 · AES-256-GCM")
+	boot.line("配置目录", dir)
 
 	cfg, found, err := config.Load(dir)
 	if err != nil {
 		return err
 	}
-	if !found {
-		slog.Info("配置不存在，将创建", "path", config.Path(dir))
+	if found {
+		boot.line("配置文件", config.Path(dir))
+	} else {
+		boot.line("配置文件", "未找到，将创建")
 	}
 
 	changed := !found
 	if cfg.Name == "" {
-		picked, err := askName(defaultName(id), stdinIsTTY(), os.Stdin)
+		// 只说明"没设置"，具体问什么交给紧接着的提示行——否则同一个信息会出现三遍。
+		boot.line("显示名称", "未设置")
+		picked, err := askName(defaultName(id), interactive, os.Stdin)
 		if err != nil {
 			return err
 		}
 		cfg.Name = picked
 		changed = true
 	}
-	if *name != "" && *name != cfg.Name {
+	if *name != "" && strings.TrimSpace(*name) != cfg.Name {
 		if len(*name) > discovery.MaxNameLen {
 			return fmt.Errorf("名字太长：%d 字节，上限 %d", len(*name), discovery.MaxNameLen)
 		}
 		cfg.Name = strings.TrimSpace(*name)
 		changed = true
 	}
+	boot.line("显示名称", cfg.Name)
+
 	if cfg.Port == 0 {
 		cfg.Port = config.DefaultPort
 		changed = true
 	}
+	boot.line("监听端口", fmt.Sprintf("%d（IPv4 + IPv6）", cfg.Port))
+	boot.line("发现组播", fmt.Sprintf("%s:%d", discovery.Group, discovery.Port))
 
+	historyState := "已启用"
+	if *noHistory {
+		historyState = "已关闭"
+	}
+	boot.line("历史记录", historyState)
+
+	// 落盘放在最后一步：前面任何一步失败都不会留下半个配置。
 	if changed {
 		if err := config.Save(dir, cfg); err != nil {
 			return fmt.Errorf("保存配置: %w", err)
 		}
-		slog.Info("配置已保存", "path", config.Path(dir), "name", cfg.Name, "port", cfg.Port)
 	}
 
+	boot.pause()
+	boot.note("正在启动发现层与消息服务…")
+
 	setLogLevel(*debug)
-	slog.Info("准备启动", "name", cfg.Name, "port", cfg.Port, "history", !*noHistory)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
@@ -122,6 +140,15 @@ func ensureIdentity(dir string) (*identity.Identity, bool, error) {
 	return id, !existed, nil
 }
 
+// identityDesc 描述身份的状态，例如「Ed25519 · 已加载 b86e57ab」。
+func identityDesc(id *identity.Identity, created bool) string {
+	state := "已加载"
+	if created {
+		state = "新建"
+	}
+	return "Ed25519 · " + state + " " + identity.ShortID(id.ID())
+}
+
 // askName 问一次展示名。
 //
 // interactive 为 false 时直接返回默认值：跑在管道、服务或脚本里时没有人能回答这个
@@ -131,7 +158,8 @@ func ensureIdentity(dir string) (*identity.Identity, bool, error) {
 // 在测试里覆盖到两条分支（测试进程的 stdin 未必不是终端）。
 func askName(fallback string, interactive bool, r io.Reader) (string, error) {
 	if !interactive {
-		slog.Info("没有终端可交互，使用默认名字", "name", fallback)
+		// 不在这里打日志：启动序列里的"显示名称"那一行已经把这个默认值交代清楚了，
+		// 中间插一条结构化日志只会把整个输出打断。
 		return fallback, nil
 	}
 
