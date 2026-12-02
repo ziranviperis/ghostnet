@@ -12,6 +12,7 @@ import (
 	"github.com/ziranviperis/ghostnet/internal/identity"
 	"github.com/ziranviperis/ghostnet/internal/protocol"
 	"github.com/ziranviperis/ghostnet/internal/secure"
+	"github.com/ziranviperis/ghostnet/internal/transport"
 )
 
 // msgHandler 在收到一条入站消息时被调用。
@@ -32,7 +33,7 @@ const defaultIdleTimeout = 60 * time.Second
 // 并发是必须的：发现层可以同时看到多个节点，串行处理会让第二个对端一直排队，
 // 而且一个阻塞不发的对端会把整台机器拖死。
 type server struct {
-	ln          net.Listener
+	ln          transport.Listener
 	me          *identity.Identity
 	onMsg       msgHandler
 	idleTimeout time.Duration
@@ -43,8 +44,8 @@ type server struct {
 	wg    sync.WaitGroup
 }
 
-// newServer 用已建好的 listener 与本地身份构造 server。onMsg 可以为 nil。
-func newServer(ln net.Listener, me *identity.Identity, onMsg msgHandler) *server {
+// newServer 用已建好的监听器与本地身份构造 server。onMsg 可以为 nil。
+func newServer(ln transport.Listener, me *identity.Identity, onMsg msgHandler) *server {
 	return &server{
 		ln:          ln,
 		me:          me,

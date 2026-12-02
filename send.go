@@ -2,13 +2,13 @@ package main
 
 import (
 	"fmt"
-	"net"
 	"time"
 
 	"github.com/ziranviperis/ghostnet/internal/identity"
 	"github.com/ziranviperis/ghostnet/internal/peer"
 	"github.com/ziranviperis/ghostnet/internal/protocol"
 	"github.com/ziranviperis/ghostnet/internal/secure"
+	"github.com/ziranviperis/ghostnet/internal/transport"
 )
 
 // 出站连接的超时：局域网里对端应该秒回，3 秒不通就是真不通。
@@ -33,7 +33,7 @@ type sender struct {
 // 身份由握手证明，而不是由报文自称：to.ID 来自发现层那条自洽的 announce，
 // 握手会验证对端确实持有对应私钥；对不上就整条投递失败。
 func (s sender) Send(to peer.Peer, body string) error {
-	conn, err := net.DialTimeout("tcp", to.Addr, dialTimeout)
+	conn, err := transport.Dial(transport.Endpoint{Network: transport.NetworkTCP, Addr: to.Addr}, dialTimeout)
 	if err != nil {
 		return fmt.Errorf("连不上 %s（%v）", to.Addr, err)
 	}

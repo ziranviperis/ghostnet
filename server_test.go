@@ -1,11 +1,11 @@
 package main
 
 import (
-	"net"
 	"testing"
 	"time"
 
 	"github.com/ziranviperis/ghostnet/internal/secure"
+	"github.com/ziranviperis/ghostnet/internal/transport"
 )
 
 // TestIdleConnectionIsClosed 验证一条认证之后不再发数据的连接会被 idle 超时踢掉。
@@ -18,7 +18,7 @@ import (
 func TestIdleConnectionIsClosed(t *testing.T) {
 	serverID, clientID := testIdentity(t), testIdentity(t)
 
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	ln, err := transport.Listen(transport.Endpoint{Network: transport.NetworkTCP, Addr: "127.0.0.1:0"})
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
@@ -30,7 +30,7 @@ func TestIdleConnectionIsClosed(t *testing.T) {
 	go srv.serve()
 	defer srv.shutdown()
 
-	conn, err := net.Dial("tcp", ln.Addr().String())
+	conn, err := transport.Dial(ln.Endpoint(), 3*time.Second)
 	if err != nil {
 		t.Fatalf("dial: %v", err)
 	}

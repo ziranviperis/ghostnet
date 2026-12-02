@@ -21,6 +21,7 @@ import (
 	"github.com/ziranviperis/ghostnet/internal/peer"
 	"github.com/ziranviperis/ghostnet/internal/protocol"
 	"github.com/ziranviperis/ghostnet/internal/secure"
+	"github.com/ziranviperis/ghostnet/internal/transport"
 	"github.com/ziranviperis/ghostnet/internal/tui"
 )
 
@@ -32,9 +33,9 @@ const defaultPort = 9000
 // ListenOn 在 addr 上监听 TCP，对每条连接先完成握手再接收消息，直到 listener
 // 被关闭。它是 listen 子命令的实现，也是"只用 TCP、不跑发现层"时的最小服务端。
 func ListenOn(id *identity.Identity, addr string) error {
-	ln, err := net.Listen("tcp", addr)
+	ln, err := transport.Listen(transport.Endpoint{Network: transport.NetworkTCP, Addr: addr})
 	if err != nil {
-		return fmt.Errorf("listen %s: %w", addr, err)
+		return err
 	}
 
 	srv := newServer(ln, id, func(_ net.Addr, m protocol.Message) {
@@ -58,7 +59,7 @@ func Listen(id *identity.Identity) {
 // 它是一条双向探针：既确认对端可达，也确认对方确实是它自称的那个身份——握手失败
 // 会明确报出来，而不是像过去那样只要端口开着就算成功。
 func Dial(id *identity.Identity) {
-	conn, err := net.Dial("tcp", defaultAddr)
+	conn, err := transport.Dial(transport.Endpoint{Network: transport.NetworkTCP, Addr: defaultAddr}, dialTimeout)
 	if err != nil {
 		slog.Error("dial failed", "addr", defaultAddr, "err", err)
 		return
@@ -104,9 +105,9 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 	defer cancel()
 
 	listenAddr := net.JoinHostPort("0.0.0.0", strconv.Itoa(int(cfg.port)))
-	ln, err := net.Listen("tcp", listenAddr)
+	ln, err := transport.Listen(transport.Endpoint{Network: transport.NetworkTCP, Addr: listenAddr})
 	if err != nil {
-		return fmt.Errorf("listen %s: %w", listenAddr, err)
+		return err
 	}
 
 	store := peer.NewStore()
