@@ -150,11 +150,11 @@ func TestDecideName(t *testing.T) {
 	}
 }
 
-// TestSplitNameFlag 钉住 --name 的可选取值。
+// TestSplitNameFlag 钉住 --name 的取值写法。
 //
-// 最关键的一条是"没给值不许吞下一条"：flag 包自己的规则是取值参数一定要吃后面
-// 那一项，照那个规则 `--name --debug` 会把 --debug 当成名字，界面就再也调不出
-// debug 日志了。
+// 两条硬规则：取值必须走等号；不带取值时不许吞掉下一条。第二条尤其要紧——flag 包
+// 自己的规则是"取值参数一定吃掉后面那一项"，照那个规则 `--name --debug` 会把
+// --debug 当成名字，界面就再也调不出 debug 日志了。
 func TestSplitNameFlag(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -162,21 +162,32 @@ func TestSplitNameFlag(t *testing.T) {
 		want    []string
 		given   string
 		present bool
+		wantErr bool
 	}{
-		{name: "不带值", args: []string{"--name"}, present: true},
-		{name: "空格分隔的取值", args: []string{"--name", "bob"}, given: "bob", present: true},
+		{name: "不带取值", args: []string{"--name"}, present: true},
 		{name: "等号写法", args: []string{"--name=bob"}, given: "bob", present: true},
-		{name: "单横线也认", args: []string{"-name", "bob"}, given: "bob", present: true},
-		{name: "取值以横线开头只能用等号", args: []string{"--name=-bob"}, given: "-bob", present: true},
+		{name: "单横线也认", args: []string{"-name=bob"}, given: "bob", present: true},
+		{name: "等号后为空", args: []string{"--name="}, present: true},
 		{name: "后面跟着别的参数时不吃掉它", args: []string{"--name", "--debug"}, want: []string{"--debug"}, present: true},
-		{name: "夹在中间", args: []string{"--debug", "--name", "bob", "--headless"}, want: []string{"--debug", "--headless"}, given: "bob", present: true},
+		{name: "夹在中间", args: []string{"--debug", "--name=bob", "--headless"}, want: []string{"--debug", "--headless"}, given: "bob", present: true},
 		{name: "没写这个参数", args: []string{"--headless"}, want: []string{"--headless"}},
-		{name: "重复出现以最后一次为准", args: []string{"--name", "--name=bob"}, given: "bob", present: true},
+		{name: "重复出现以最后一次为准", args: []string{"--name=", "--name=bob"}, given: "bob", present: true},
+		{name: "空格写法被拒", args: []string{"--name", "bob"}, wantErr: true},
+		{name: "空格写法夹在中间也被拒", args: []string{"--debug", "--name", "bob"}, wantErr: true},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			rest, given, present := splitNameFlag(tt.args)
+			rest, given, present, err := splitNameFlag(tt.args)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatal("空格写法应当报错")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("splitNameFlag: %v", err)
+			}
 			if present != tt.present {
 				t.Errorf("present = %v，期望 %v", present, tt.present)
 			}
@@ -198,7 +209,7 @@ func TestSplitNameFlag(t *testing.T) {
 
 // TestParseFlagsAcceptsEveryFlag 验证四个开关都能解析到该去的地方。
 func TestParseFlagsAcceptsEveryFlag(t *testing.T) {
-	got, err := parseFlags([]string{"--name", "bob", "--headless", "--debug", "--no-history"})
+	got, err := parseFlags([]string{"--name=bob", "--headless", "--debug", "--no-history"})
 	if err != nil {
 		t.Fatalf("parseFlags: %v", err)
 	}
@@ -254,10 +265,21 @@ func TestParseFlagsRejectsRemovedSubcommands(t *testing.T) {
 }
 
 // TestParseFlagsRejectsStrayPositional 验证多出来的位置参数仍然被拒。
-//
-// --name 现在可以带值，但"带值"只吃一项：再多就是位置参数，照旧不许。
 func TestParseFlagsRejectsStrayPositional(t *testing.T) {
-	if _, err := parseFlags([]string{"--name", "bob", "extra"}); err == nil {
+	if _, err := parseFlags([]string{"--headless", "extra"}); err == nil {
 		t.Error("多余的位置参数应当被拒绝")
+	}
+}
+
+// TestParseFlagsSpaceSeparatedNameIsRejected 验证 `--name 名字` 这种空格写法
+// 在 parseFlags 这一层就被挡住，并且给出的是"用等号写"的提示，而不是一句
+// 让人摸不着头脑的"不认识的参数"。
+func TestParseFlagsSpaceSeparatedNameIsRejected(t *testing.T) {
+	_, err := parseFlags([]string{"--name", "bob"})
+	if err == nil {
+		t.Fatal("空格写法应当被拒绝")
+	}
+	if !strings.Contains(err.Error(), "--name=bob") {
+		t.Errorf("错误信息里应当示范等号写法，得到 %q", err)
 	}
 }

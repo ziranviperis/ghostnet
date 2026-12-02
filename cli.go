@@ -24,13 +24,15 @@ import (
 const usageText = `GHostNet —— 零配置的局域网 P2P 聊天工具
 
 用法:
-  ghostnet [--参数]
+  ghostnet [--参数[=取值]]
 
 第一次运行会问一次用户名，之后一律从配置读。改名用 --name。
 端口也来自配置文件。
 
+参数一律写成 --名字；带取值时用等号，例如 --name=alice，中间不留空格。
+
 参数:
-  --name [名字]   重新设置用户名：不带值就弹出来问，带上值就直接用
+  --name[=名字]   重新设置用户名：带取值就直接用，不带取值就弹出来问
   --headless      强制行式 REPL（stdin 不是终端时会自动降级，无需手动指定）
   --debug         输出 Debug 级日志，包含每轮广播的细节
   --no-history    不把聊天记录与手动节点写入磁盘（连目录都不会创建）
@@ -64,30 +66,32 @@ type options struct {
 	noHistory bool
 }
 
-// nameFlag 是那个"可以带值、也可以不带值"的参数名。
+// nameFlag 是那个"可以带取值、也可以不带取值"的参数名。
 const nameFlag = "name"
 
-// splitNameFlag 把 --name（可带值）从参数里拆出来，返回剩下的参数。
+// splitNameFlag 把 --name 从参数里拆出来，返回剩下的参数。
 //
 // 为什么要自己做这一步：flag 包只认两种参数——布尔开关自带真假，其余一律吃掉后面
-// 那一项当取值。而这里要的是第三种：有值就用值，没值也不许吞掉下一条（否则
-// `--name --debug` 会把 --debug 当成名字）。剩下的参数照样交给 flag 包解析，
-// 只有这一个参数需要特殊对待。
+// 那一项当取值。而 --name 要的是第三种：带取值就用取值，不带取值也不许吞掉下一条。
 //
-// 取值写成 `--name bob` 或 `--name=bob` 都可以；取值本身以 - 开头时只能用后者，
-// 因为按约定以 - 开头的那一项是下一个参数。重复出现时以最后一次为准。
-func splitNameFlag(args []string) (rest []string, given string, present bool) {
+// 取值的写法因此被限定成等号，也就是 `--name=<名字>`。这不是洁癖：一旦允许
+// `--name 名字` 这种空格写法，就没法只靠参数自身判断后面那一项到底是取值还是下一个
+// 参数（`--name --debug` 会把 --debug 变成名字）。规定成等号之后，每个参数自身就
+// 说明了自己有没有携带取值。
+func splitNameFlag(args []string) (rest []string, given string, present bool, err error) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 
 		switch {
 		case a == "--"+nameFlag || a == "-"+nameFlag:
+			// 后面紧跟一个非参数项：这是空格写法，明确指出来让他改，而不是把它
+			// 当成位置参数丢一句"不认识的参数"让他自己猜。
+			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				return nil, "", false, fmt.Errorf("--%s 的取值要用等号写，例如 --%s=%s",
+					nameFlag, nameFlag, args[i+1])
+			}
 			present = true
 			given = ""
-			if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
-				given = args[i+1]
-				i++
-			}
 
 		case strings.HasPrefix(a, "--"+nameFlag+"="), strings.HasPrefix(a, "-"+nameFlag+"="):
 			present = true
@@ -97,7 +101,7 @@ func splitNameFlag(args []string) (rest []string, given string, present bool) {
 			rest = append(rest, a)
 		}
 	}
-	return rest, given, present
+	return rest, given, present, nil
 }
 
 // parseFlags 解析参数，并给 flag 包配上自己的用法说明。
@@ -109,7 +113,10 @@ func parseFlags(args []string) (options, error) {
 		return options{}, flag.ErrHelp
 	}
 
-	rest, given, present := splitNameFlag(args)
+	rest, given, present, err := splitNameFlag(args)
+	if err != nil {
+		return options{}, err
+	}
 	given = strings.TrimSpace(given)
 
 	fs := flag.NewFlagSet("ghostnet", flag.ContinueOnError)
@@ -125,7 +132,7 @@ func parseFlags(args []string) (options, error) {
 	}
 	if fs.NArg() > 0 {
 		// 位置参数在过去是子命令。静默忽略只会让人以为它生效了。
-		return options{}, fmt.Errorf("不认识的参数 %q（用法见 ghostnet --help）", fs.Arg(0))
+		return options{}, fmt.Errorf("不认识的参数 %q（参数写成 --名字 或 --名字=取值，用法见 ghostnet --help）", fs.Arg(0))
 	}
 
 	return options{
@@ -221,7 +228,7 @@ func run(args []string) error {
 			// 明确要求改名），也不能编一个名字出来，只能如实报错，并指一下另一条
 			// 没有终端也能走的路。
 			if !interactive {
-				return errors.New("--name 不带值时要重新询问用户名，而 stdin 不是终端；请写成 --name <名字>，或直接改 config.json 里的 name")
+				return errors.New("--name 不带取值时要重新询问用户名，而 stdin 不是终端；请写成 --name=<名字>，或直接改 config.json 里的 name")
 			}
 			boot.step("显示名称", "state", "重新设置")
 		}
