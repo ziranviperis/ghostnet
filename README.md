@@ -1,6 +1,6 @@
 # GHostNet
 
-**零配置的局域网 P2P 聊天工具 —— 没有服务器，没有账号，不依赖互联网。**
+**零配置的局域网 P2P 聊天工具。**
 
 [![Go](https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white)](https://go.dev)
 [![License](https://img.shields.io/badge/license-MIT-8B7CF6)](LICENSE)
@@ -50,7 +50,7 @@ go build -o ghostnet .
 ghostnet start
 ```
 
-第一次启动会把整个引导过程记在命令行上（在进入全屏界面之前，一条一条地出）：
+第一次启动会自动配置目录和私钥以及询问用户名：
 
 ```
 time=… level=INFO msg="启动 GHostNet" platform=windows/amd64 commit=1fbd42d
@@ -69,10 +69,8 @@ time=… level=INFO msg=正在启动发现层与消息服务
 ```
 
 之后再启动就只走一遍同样的检查、不再问名字。`--no-history`、`--debug`、`--headless` 仍然可用，`--name` 的含义是「改名并写回配置」。
-
-> 格式和运行期其它日志完全一致，只是**一条一条地出**，每条之间停约 110ms，这样才看得清启动都做了什么。只有在终端里运行时才有这个节奏；管道、服务和脚本里内容照打但一口气打完。
 >
-> 端口是固定值，不需要也不允许在命令行指定——正常使用中你不需要知道它的存在。要改就改 `config.json`。
+> 端口是固定值，不需要也不允许在命令行指定，如果需要则修改 `config.json`。
 
 几秒内两台机器就会互相显示，`Tab` 切到节点列表，`↑` `↓` 选中对方，`Enter` 开始聊天。
 
@@ -156,9 +154,9 @@ stdin 不是终端（管道、重定向、服务环境）时自动启用：
 | 消息 | TCP 短连接，每条消息一次投递；AES-256-GCM 加密，长度前缀分帧 |
 | 终端界面 | [bubbletea](https://github.com/charmbracelet/bubbletea) + [lipgloss](https://github.com/charmbracelet/lipgloss) |
 
-每条消息的行尾都会标出这次会话**实际使用的地址**：出站是你拨通的那一个，入站是对方的临时源端口，后面再附上它在档案里自报的监听地址。两者分开显示——前者是观测，后者只是声明。
+每条消息的行尾都会标出这次会话**实际使用的地址**：出站是你拨通的那一个，入站是对方的临时源端口，后面再附上它在档案里自报的监听地址。
 
-TCP 服务是**双栈监听**的，同一个端口同时接受 IPv4 与 IPv6；档案里也会带上全局/ULA 的 IPv6 地址。但发现层仍基于 IPv4 组播，所以纯 IPv6 节点之间要靠 `/connect` 手输地址，自动发现要等 `Announce` 携带地址列表那一步。
+TCP 服务是**双栈监听**的，同一个端口同时接受 IPv4 与 IPv6；档案里也会带上全局/ULA 的 IPv6 地址。但发现层仍基于 IPv4 组播，所以纯 IPv6 节点之间要靠 `/connect` 手动指定地址，自动发现要等 `Announce` 携带地址列表那一步。
 
 ### 本地文件
 
