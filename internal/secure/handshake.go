@@ -53,7 +53,7 @@ type finishFrame struct {
 //
 // A 是发起方：先发 hello，验证 helloAck 之后才发出自己的签名。顺序不能反——
 // 在验证对端之前不交出任何可用于证明身份的东西。
-func dial(conn net.Conn, me *identity.Identity, expectID string, rnd io.Reader, timeout time.Duration) (*Conn, error) {
+func dial(conn net.Conn, me *identity.Identity, expectID string, local Profile, rnd io.Reader, timeout time.Duration) (*Conn, error) {
 	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 		return nil, fmt.Errorf("设置握手时限: %w", err)
 	}
@@ -107,18 +107,26 @@ func dial(conn net.Conn, me *identity.Identity, expectID string, rnd io.Reader, 
 		return nil, fmt.Errorf("发送 finish: %w", err)
 	}
 
-	// 握手期的时限到此为止，之后由调用方决定（服务端会设自己的 idle timeout）。
+	c, err := newConn(conn, br, ack.ID, ack.Pub, true, ks)
+	if err != nil {
+		return nil, err
+	}
+	// 交换档案仍算会话建立的一部分，所以在清除握手时限之前做。
+	if err := c.exchangeProfile(local); err != nil {
+		return nil, err
+	}
+
+	// 会话已经建立，时限到此为止，之后由调用方决定（服务端会设自己的 idle timeout）。
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return nil, fmt.Errorf("清除握手时限: %w", err)
 	}
-
-	return newConn(conn, br, ack.ID, ack.Pub, true, ks)
+	return c, nil
 }
 
 // accept 是 Accept 的实现，多了可注入的随机源与时限。
 //
 // B 是响应方：先收 hello，再回带签名的 helloAck，最后验证对方的 finish。
-func accept(conn net.Conn, me *identity.Identity, rnd io.Reader, timeout time.Duration) (*Conn, error) {
+func accept(conn net.Conn, me *identity.Identity, local Profile, rnd io.Reader, timeout time.Duration) (*Conn, error) {
 	if err := conn.SetDeadline(time.Now().Add(timeout)); err != nil {
 		return nil, fmt.Errorf("设置握手时限: %w", err)
 	}
@@ -173,11 +181,18 @@ func accept(conn net.Conn, me *identity.Identity, rnd io.Reader, timeout time.Du
 		return nil, err
 	}
 
+	c, err := newConn(conn, br, hello.ID, hello.Pub, false, ks)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.exchangeProfile(local); err != nil {
+		return nil, err
+	}
+
 	if err := conn.SetDeadline(time.Time{}); err != nil {
 		return nil, fmt.Errorf("清除握手时限: %w", err)
 	}
-
-	return newConn(conn, br, hello.ID, hello.Pub, false, ks)
+	return c, nil
 }
 
 // newEphemeral 生成一次性的 X25519 密钥与握手用的新鲜随机。

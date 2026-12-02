@@ -36,6 +36,13 @@ type sentMsg struct {
 	err  error
 }
 
+// connectedMsg 是一次手动连接的结果，由 tea.Cmd 在后台完成后回投。
+type connectedMsg struct {
+	addr string
+	p    peer.Peer
+	err  error
+}
+
 // tickMsg 驱动节点表刷新与相对时间重绘。
 type tickMsg time.Time
 
@@ -86,10 +93,20 @@ type Deps struct {
 	Inbox    <-chan IncomingMsg // 网络层投递入站消息
 	Quit     func()             // 请求整个 daemon 停止
 
-	// Send 把一条消息投递给目标节点。拨号、超时、以及将来的加密握手都在这个
-	// 函数里，界面只负责把返回的错误变成一行提示——它不碰 net.Dial，也不碰
-	// internal/secure。调用发生在 tea.Cmd 的 goroutine 里，因此允许阻塞。
+	// OnlineTimeout 是一个节点静默多久之后算离线。
+	//
+	// 判据必须看「最近有没有广播」，不能看「在不在节点表里」：手动添加的地址永不
+	// 于过期，按表判断会让这类节点永远显示在线。
+	OnlineTimeout time.Duration
+
+	// Send 把一条消息投递给目标节点。拨号、超时、加密握手都在这个函数里，界面只
+	// 负责把返回的错误变成一行提示——它不碰 net.Dial，也不碰 internal/secure。
+	// 调用发生在 tea.Cmd 的 goroutine 里，因此允许阻塞。
 	Send func(to peer.Peer, body string) error
+
+	// Connect 做一次手动连接：拨地址、握手、把对端登记进节点表，返回登记后的节点。
+	// 同样在 tea.Cmd 里执行，界面不会被一次连接超时卡住。
+	Connect func(addr string) (peer.Peer, error)
 }
 
 // focus 表示当前按键落在哪个区域。
@@ -129,14 +146,21 @@ type Model struct {
 // 初始焦点放在输入框：绝大多数时候用户是在跟当前选中的节点说话，而节点会在
 // 第一轮 tick 之后自动选中第一个。
 //
-// 未设置 Deps.Send 时兜底为一个返回错误的实现，见函数内注释。
+// 未设置 Deps.Send / Deps.Connect 时兜底为返回错误的实现，见函数内注释。
 func New(d Deps) Model {
-	// 发送函数是在 tea.Cmd 的 goroutine 里被调用的，漏设时就是一次 nil 调用：
+	// 这两个函数都是在 tea.Cmd 的 goroutine 里被调用的，漏设时就是一次 nil 调用：
 	// panic 发生在后台 goroutine，整个进程随之中止，堆栈里也看不出是哪个依赖
 	// 没配。兜底成返回错误的实现，让"缺配置"表现为状态栏上的一行提示，而不是
 	// 一次事后难以定位的崩溃。
 	if d.Send == nil {
 		d.Send = func(peer.Peer, string) error { return errors.New("发送功能未初始化") }
+	}
+	if d.Connect == nil {
+		d.Connect = func(string) (peer.Peer, error) { return peer.Peer{}, errors.New("手动连接未初始化") }
+	}
+	// 零值会让所有节点都判定为离线，那不是一个有意义的状态，给一个保守默认。
+	if d.OnlineTimeout <= 0 {
+		d.OnlineTimeout = 10 * time.Second
 	}
 
 	ti := textinput.New()
@@ -221,6 +245,16 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.appendChat(msg.toID, chatEntry{at: msg.at, self: true, body: msg.body})
 			m.setStatus("已发送", statusOK)
 		}
+		return m, nil
+
+	case connectedMsg:
+		if msg.err != nil {
+			m.setStatus("连接失败："+msg.err.Error(), statusErr)
+			return m, nil
+		}
+		m.refresh()
+		m.selectByID(msg.p.ID)
+		m.setStatus("已连接 "+nodeName(node{peer: msg.p}), statusOK)
 		return m, nil
 	}
 
@@ -342,6 +376,11 @@ func (m Model) send() (tea.Model, tea.Cmd) {
 		return m, nil
 	}
 
+	// 以 / 开头的输入是命令，不是消息。
+	if strings.HasPrefix(text, "/") {
+		return m.runCommand(text)
+	}
+
 	cur, ok := m.selected()
 	if !ok {
 		m.setStatus("还没有发现任何节点", statusErr)
@@ -367,6 +406,46 @@ func (m Model) send() (tea.Model, tea.Cmd) {
 	}
 }
 
+// runCommand 处理以 / 开头的输入。
+//
+// 目前只有 /connect：组播坏掉时它是唯一能接上对端的方式（VPN 劫持组播、Wi-Fi
+// 接入点丢弃组播、VMware 不转发组播，见 docs/troubleshooting.md）。
+func (m Model) runCommand(text string) (tea.Model, tea.Cmd) {
+	cmd, rest, _ := strings.Cut(text, " ")
+
+	switch cmd {
+	case "/connect":
+		addr := strings.TrimSpace(rest)
+		if addr == "" {
+			m.setStatus("用法：/connect ip:port", statusErr)
+			return m, nil
+		}
+		m.input.Reset()
+		m.setStatus("连接中…", statusInfo)
+
+		// 拨号同样要离开事件循环，否则界面会卡到连接超时为止。
+		connect := m.deps.Connect
+		return m, func() tea.Msg {
+			p, err := connect(addr)
+			return connectedMsg{addr: addr, p: p, err: err}
+		}
+
+	default:
+		m.setStatus("未知命令："+cmd, statusErr)
+		return m, nil
+	}
+}
+
+// selectByID 把选中项移到指定节点上，没有这个节点就保持不动。
+func (m *Model) selectByID(id string) {
+	for i, n := range m.nodes {
+		if n.peer.ID == id {
+			m.sel = i
+			return
+		}
+	}
+}
+
 // setStatus 更新状态栏文字与颜色。
 func (m *Model) setStatus(text string, kind statusKind) {
 	m.status = text
@@ -381,14 +460,20 @@ func (m Model) selected() (node, bool) {
 	return m.nodes[m.sel], true
 }
 
-// refresh 重建节点列表：在线节点来自 Store 快照，离线节点来自"见过"的记忆。
+// refresh 重建节点列表。
+//
+// 在线判据是"最近还在广播"，不是"在不在节点表里"。这个区别是必需的：手动添加的
+// 地址永不于过期，按表判断会让这类节点永远显示在线，哪怕对方早就关机。
 func (m *Model) refresh() {
 	snapshot := m.deps.Store.Snapshot()
+	now := time.Now()
 
 	onlineIDs := make(map[string]struct{}, len(snapshot))
 	for _, p := range snapshot {
-		onlineIDs[p.ID] = struct{}{}
 		m.known[p.ID] = p
+		if p.Online(now, m.deps.OnlineTimeout) {
+			onlineIDs[p.ID] = struct{}{}
+		}
 	}
 
 	var offline []peer.Peer
@@ -402,7 +487,6 @@ func (m *Model) refresh() {
 	})
 	if len(offline) > maxOfflineShown {
 		m.pruneKnown(onlineIDs, offline[maxOfflineShown:])
-		offline = offline[:maxOfflineShown]
 	}
 
 	selectedID := ""
@@ -410,12 +494,10 @@ func (m *Model) refresh() {
 		selectedID = cur.peer.ID
 	}
 
-	nodes := make([]node, 0, len(snapshot)+len(offline))
-	for _, p := range snapshot {
-		nodes = append(nodes, node{peer: p, online: true, unread: m.unread[p.ID]})
-	}
-	for _, p := range offline {
-		nodes = append(nodes, node{peer: p, online: false, unread: m.unread[p.ID]})
+	nodes := make([]node, 0, len(m.known))
+	for _, p := range m.known {
+		_, online := onlineIDs[p.ID]
+		nodes = append(nodes, node{peer: p, online: online, unread: m.unread[p.ID]})
 	}
 
 	// 在线节点按名字排序，让列表不会因为宣告顺序而每秒抖动。

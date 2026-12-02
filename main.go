@@ -38,7 +38,7 @@ func ListenOn(id *identity.Identity, addr string) error {
 		return err
 	}
 
-	srv := newServer(ln, id, func(_ net.Addr, m protocol.Message) {
+	srv := newServer(ln, id, secure.Profile{}, func(_ net.Addr, m protocol.Message) {
 		// 正文不进日志：加密只保护线路，日志里躺着明文等于白干。
 		slog.Info("received message", "type", m.Type, "peer", m.From, "bytes", len(m.Body))
 	})
@@ -67,7 +67,7 @@ func Dial(id *identity.Identity) {
 	defer conn.Close()
 
 	// 期望身份留空：这里只是探活，接受对端是谁并把它打印出来。
-	sc, err := secure.Dial(conn, id, "")
+	sc, err := secure.Dial(conn, id, "", secure.Profile{})
 	if err != nil {
 		slog.Error("handshake failed", "addr", defaultAddr, "err", err)
 		return
@@ -121,20 +121,28 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 	// 出站发送只有一份实现，两个前端共用同一个函数值。这里构造一次而不是各处
 	// 现造：M2 的加密握手、手动连接都只改 sender 一处，而 sender 现在带上了每个
 	// 地址的失败记录——每条消息现造一个的话，失败冷却永远不会生效。
-	sendFn := newSender(cfg.id).Send
+	// 拿不到网卡只影响"对端能不能反过来连我们"，不该阻止启动：发现层自己还会
+	// 再枚举一次，那一次失败会让它报出更有意义的信息。
+	ifaces, err := discovery.LocalInterfaces()
+	if err != nil {
+		slog.Warn("cannot enumerate interfaces for local profile", "err", err)
+	}
+	local := localProfile(cfg.name, cfg.port, ifaces)
+	sendFn := newSender(cfg.id, local).Send
+	connectFn := connector{me: cfg.id, store: store, local: local}.Connect
 
 	var srv *server
 	var uiDone <-chan struct{}
 	if headless {
-		r := &repl{store: store, me: cfg.id, quit: cancel, sendFn: sendFn}
-		srv = newServer(ln, cfg.id, r.onMessage)
+		r := &repl{store: store, me: cfg.id, quit: cancel, sendFn: sendFn, connect: connectFn}
+		srv = newServer(ln, cfg.id, local, r.onMessage)
 		go r.watchPeers(ctx)
 		go r.run()
 		// 行式界面没有接管终端，也就没有需要收尾的终端状态，
 		// uiDone 保持 nil，收尾时跳过等待。
 	} else {
-		srv = newServer(ln, cfg.id, nil)
-		uiDone = startTUI(ctx, cancel, cfg, store, srv, sendFn)
+		srv = newServer(ln, cfg.id, local, nil)
+		uiDone = startTUI(ctx, cancel, cfg, store, srv, uiDeps{send: sendFn, connect: connectFn})
 	}
 
 	slog.Info("daemon starting",
@@ -202,12 +210,20 @@ const uiShutdownTimeout = 5 * time.Second
 // inboxSize 是入站消息在交给界面之前的缓冲区长度。
 const inboxSize = 64
 
+// uiDeps 是网络层交给界面的一组依赖。
+//
+// 打包传递是因为它们会一起增长：发送、手动连接，将来还会有档案与已验证状态。
+type uiDeps struct {
+	send    func(peer.Peer, string) error
+	connect func(string) (peer.Peer, error)
+}
+
 // startTUI 启动全屏界面。它在后台运行，界面退出即视为请求整体停止。
 //
-// sendFn 是出站投递的实现，由调用方构造后注入——界面自己不拨号，也就不需要知道
-// 将来的加密握手。返回的通道在界面完全退出、终端状态恢复之后关闭；调用方必须
-// 等到它关闭才能返回，进程一旦结束，界面没做完的终端恢复就再也没有机会执行了。
-func startTUI(ctx context.Context, cancel context.CancelFunc, cfg daemonConfig, store *peer.Store, srv *server, sendFn func(peer.Peer, string) error) <-chan struct{} {
+// ui 是网络层注入给界面的依赖：界面因此既不拨号、也不握过手，更不需要知道自己接的
+// 是不是 TCP。返回的通道在界面完全退出、终端状态恢复之后关闭；调用方必须等到它关闭
+// 才能返回，进程一旦结束，界面没做完的终端恢复就再也没有机会执行了。
+func startTUI(ctx context.Context, cancel context.CancelFunc, cfg daemonConfig, store *peer.Store, srv *server, ui uiDeps) <-chan struct{} {
 	// 全屏界面独占终端，日志必须先离开 stderr：一行日志就足以让输入行错位。
 	restore := redirectLogsToConfigFile()
 
@@ -222,13 +238,15 @@ func startTUI(ctx context.Context, cancel context.CancelFunc, cfg daemonConfig, 
 	}
 
 	model := tui.New(tui.Deps{
-		SelfID:   cfg.id.ID(),
-		SelfName: cfg.name,
-		Port:     cfg.port,
-		Store:    store,
-		Inbox:    inbox,
-		Quit:     cancel,
-		Send:     sendFn,
+		SelfID:        cfg.id.ID(),
+		SelfName:      cfg.name,
+		Port:          cfg.port,
+		Store:         store,
+		Inbox:         inbox,
+		Quit:          cancel,
+		OnlineTimeout: beacon.DefaultTimeout,
+		Send:          ui.send,
+		Connect:       ui.connect,
 	})
 	prog := tea.NewProgram(model, tea.WithAltScreen())
 

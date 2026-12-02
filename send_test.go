@@ -65,7 +65,7 @@ func TestSenderWritesChatFrame(t *testing.T) {
 		}
 		defer conn.Close()
 
-		sc, err := secure.Accept(conn, serverID)
+		sc, err := secure.Accept(conn, serverID, secure.Profile{})
 		if err != nil {
 			t.Logf("服务端握手失败: %v", err)
 			return
@@ -79,7 +79,7 @@ func TestSenderWritesChatFrame(t *testing.T) {
 	}()
 
 	to := peerAt(serverID.ID(), "alpha", ln.Addr().String())
-	if err := newSender(clientID).Send(to, "hello 世界"); err != nil {
+	if err := newSender(clientID, secure.Profile{}).Send(to, "hello 世界"); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 
@@ -119,11 +119,11 @@ func TestSenderRejectsWrongPeerIdentity(t *testing.T) {
 		}
 		defer conn.Close()
 		// 握手会成功，但对面不是调用方期望的那个人。
-		_, _ = secure.Accept(conn, actualID)
+		_, _ = secure.Accept(conn, actualID, secure.Profile{})
 	}()
 
 	to := peerAt(expectedID.ID(), "alpha", ln.Addr().String())
-	err = newSender(clientID).Send(to, "hi")
+	err = newSender(clientID, secure.Profile{}).Send(to, "hi")
 	if err == nil {
 		t.Fatal("对端身份不符时投递应当失败")
 	}
@@ -147,7 +147,7 @@ func TestSenderReportsUnreachable(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	err = newSender(me).Send(peerAt("peer", "", addr), "hi")
+	err = newSender(me, secure.Profile{}).Send(peerAt("peer", "", addr), "hi")
 	if err == nil {
 		t.Fatal("往一个没有监听的地址发送应当失败")
 	}
@@ -203,7 +203,7 @@ func TestAttemptTimeoutSplitsDialBudget(t *testing.T) {
 
 // TestPlanSkipsAddressThatJustFailed 验证失败过的地址在冷却窗口内被跳过。
 func TestPlanSkipsAddressThatJustFailed(t *testing.T) {
-	s := newSender(testIdentity(t))
+	s := newSender(testIdentity(t), secure.Profile{})
 	ep := testEndpoint("10.0.0.1:9000")
 	s.recordFailure(ep.Key())
 
@@ -218,7 +218,7 @@ func TestPlanSkipsAddressThatJustFailed(t *testing.T) {
 
 // TestPlanRecoversAfterCooldown 验证冷却窗口过去之后地址重新可用。
 func TestPlanRecoversAfterCooldown(t *testing.T) {
-	s := newSender(testIdentity(t))
+	s := newSender(testIdentity(t), secure.Profile{})
 	ep := testEndpoint("10.0.0.1:9000")
 	s.recordFailure(ep.Key())
 
@@ -230,7 +230,7 @@ func TestPlanRecoversAfterCooldown(t *testing.T) {
 
 // TestPlanRecoversAfterSuccess 验证成功会立刻清掉失败标记，不必等冷却走完。
 func TestPlanRecoversAfterSuccess(t *testing.T) {
-	s := newSender(testIdentity(t))
+	s := newSender(testIdentity(t), secure.Profile{})
 	ep := testEndpoint("10.0.0.1:9000")
 	s.recordFailure(ep.Key())
 	s.recordSuccess(ep.Key())
@@ -242,7 +242,7 @@ func TestPlanRecoversAfterSuccess(t *testing.T) {
 
 // TestPlanPutsLastSuccessFirst 验证上次成功过的地址被提到最前（粘性）。
 func TestPlanPutsLastSuccessFirst(t *testing.T) {
-	s := newSender(testIdentity(t))
+	s := newSender(testIdentity(t), secure.Profile{})
 	first := testEndpoint("10.0.0.1:9000")
 	second := testEndpoint("10.0.0.2:9000")
 
@@ -285,7 +285,7 @@ func TestSendTriesNextAddressWhenFirstIsDead(t *testing.T) {
 		}
 		defer conn.Close()
 
-		sc, err := secure.Accept(conn, serverID)
+		sc, err := secure.Accept(conn, serverID, secure.Profile{})
 		if err != nil {
 			t.Logf("服务端握手失败: %v", err)
 			return
@@ -299,7 +299,7 @@ func TestSendTriesNextAddressWhenFirstIsDead(t *testing.T) {
 	}()
 
 	to := peerWithAddrs(serverID.ID(), deadAddr, live.Addr().String())
-	if err := newSender(clientID).Send(to, "second-address-works"); err != nil {
+	if err := newSender(clientID, secure.Profile{}).Send(to, "second-address-works"); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 
@@ -316,7 +316,7 @@ func TestSendTriesNextAddressWhenFirstIsDead(t *testing.T) {
 // TestSendFailsFastWhenAllAddressesJustFailed 验证全部地址都在冷却里时立刻报错，
 // 而不是又挨一轮超时。
 func TestSendFailsFastWhenAllAddressesJustFailed(t *testing.T) {
-	s := newSender(testIdentity(t))
+	s := newSender(testIdentity(t), secure.Profile{})
 	to := peerWithAddrs("peer", "10.255.255.1:9000")
 	s.recordFailure(to.Endpoints[0].Key())
 
@@ -331,7 +331,7 @@ func TestSendFailsFastWhenAllAddressesJustFailed(t *testing.T) {
 
 // TestSendWithoutAddress 验证没有地址时不 panic，而是给出明确错误。
 func TestSendWithoutAddress(t *testing.T) {
-	s := newSender(testIdentity(t))
+	s := newSender(testIdentity(t), secure.Profile{})
 	if err := s.Send(peer.Peer{ID: "peer"}, "hi"); err == nil {
 		t.Fatal("没有地址时发送应当失败")
 	}

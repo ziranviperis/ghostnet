@@ -37,10 +37,11 @@ func stdinIsTTY() bool {
 // 它同时被多个 goroutine 调用（每个入站连接一个、节点监看一个、用户输入一个），
 // 因此所有对 stdout 的写入都必须经过 printLine 加锁，否则多行输出会交织在一起。
 type repl struct {
-	store  *peer.Store
-	me     *identity.Identity
-	quit   func()                                // 请求整体停止（/quit 用它取消 ctx）
-	sendFn func(to peer.Peer, body string) error // 拨号并投递，REPL 不碰 net.Dial
+	store   *peer.Store
+	me      *identity.Identity
+	quit    func()                                // 请求整体停止（/quit 用它取消 ctx）
+	sendFn  func(to peer.Peer, body string) error // 拨号并投递，REPL 不碰 net.Dial
+	connect func(addr string) (peer.Peer, error)  // 手动连接，同样不碰 net.Dial
 
 	// out 是唯一的输出目标，nil 表示 os.Stdout。只有测试会设置它，
 	// 用来把输出接走做断言；生产路径保持 nil。
@@ -139,6 +140,7 @@ func (r *repl) run() {
 	r.printLine("ghostnet daemon started")
 	r.printLine("  /peers              列出当前发现的节点")
 	r.printLine("  /msg <id|name> <文本>  给某个节点发一条消息")
+	r.printLine("  /connect <ip:port>  手动连接一个节点（组播失效时用）")
 	r.printLine("  /quit               退出")
 
 	sc := bufio.NewScanner(os.Stdin)
@@ -156,13 +158,15 @@ func (r *repl) run() {
 		switch cmd {
 		case "/peers":
 			r.printPeers()
+		case "/connect":
+			r.handleConnect(rest)
 		case "/msg":
 			r.handleMsg(rest)
 		case "/quit", "/exit":
 			r.quit()
 			return
 		case "/help":
-			r.printLine("/peers  /msg <id|name> <文本>  /quit")
+			r.printLine("/peers  /msg <id|name> <文本>  /connect <ip:port>  /quit")
 		default:
 			r.printLine("未知命令 " + cmd + "，输入 /help 看用法")
 		}
@@ -193,6 +197,35 @@ func primaryAddr(p peer.Peer) string {
 		return ep.Addr
 	}
 	return "-"
+}
+
+// handleConnect 处理 "/connect <ip:port>"。
+//
+// 这是组播坏掉时的唯一通路：VPN 劫持组播、Wi-Fi 接入点丢组播、VMware 不转发组播
+// 时，发现层什么都收不到，只能手输地址。
+func (r *repl) handleConnect(rest string) {
+	addr := strings.TrimSpace(rest)
+	if addr == "" {
+		r.printLine("用法：/connect <ip:port>")
+		return
+	}
+	if r.connect == nil {
+		r.printLine("连接失败：手动连接未初始化")
+		return
+	}
+
+	r.printLine("连接 " + addr + " …")
+	p, err := r.connect(addr)
+	if err != nil {
+		r.printLine("连接失败：" + err.Error())
+		return
+	}
+
+	name := p.Name
+	if name == "" {
+		name = identity.ShortID(p.ID)
+	}
+	r.printLine(fmt.Sprintf("已连接 %s（%s）", name, identity.ShortID(p.ID)))
 }
 
 // handleMsg 处理 "/msg <id|name> <文本>"。

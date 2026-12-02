@@ -327,3 +327,32 @@ func TestConcurrentAccess(t *testing.T) {
 		t.Errorf("表里有 %d 个节点，期望 %d 个", got, want)
 	}
 }
+
+// TestOnlineOnlyCountsAnnounceAddresses 验证在线判据只认广播来源。
+//
+// 手动地址永不于过期，如果拿「在表里」当在线，手动添加的节点会永远显示在线。
+func TestOnlineOnlyCountsAnnounceAddresses(t *testing.T) {
+	now := time.Now()
+	const timeout = 10 * time.Second
+
+	manual := Endpoint{Endpoint: ep("10.0.0.1:9000"), Source: SourceManual, LastSeen: now}
+	if (Peer{ID: "a", Endpoints: []Endpoint{manual}}).Online(now, timeout) {
+		t.Error("只有手动地址的节点不该被判为在线")
+	}
+
+	fresh := Endpoint{Endpoint: ep("10.0.0.1:9000"), Source: SourceAnnounce, LastSeen: now}
+	if !(Peer{ID: "a", Endpoints: []Endpoint{fresh}}).Online(now, timeout) {
+		t.Error("刚广播过的节点应当在线")
+	}
+
+	stale := Endpoint{Endpoint: ep("10.0.0.1:9000"), Source: SourceAnnounce, LastSeen: now.Add(-time.Minute)}
+	if (Peer{ID: "a", Endpoints: []Endpoint{stale}}).Online(now, timeout) {
+		t.Error("广播已经过期的节点不该被判为在线")
+	}
+
+	// 手动 + 过期广播：仍然离线。
+	mixed := Peer{ID: "a", Endpoints: []Endpoint{manual, stale}}
+	if mixed.Online(now, timeout) {
+		t.Error("手动地址不能把过期的广播地址撑成在线")
+	}
+}

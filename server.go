@@ -35,6 +35,7 @@ const defaultIdleTimeout = 60 * time.Second
 type server struct {
 	ln          transport.Listener
 	me          *identity.Identity
+	local       secure.Profile
 	onMsg       msgHandler
 	idleTimeout time.Duration
 	serveDone   chan struct{}
@@ -45,10 +46,11 @@ type server struct {
 }
 
 // newServer 用已建好的监听器与本地身份构造 server。onMsg 可以为 nil。
-func newServer(ln transport.Listener, me *identity.Identity, onMsg msgHandler) *server {
+func newServer(ln transport.Listener, me *identity.Identity, local secure.Profile, onMsg msgHandler) *server {
 	return &server{
 		ln:          ln,
 		me:          me,
+		local:       local,
 		onMsg:       onMsg,
 		idleTimeout: defaultIdleTimeout,
 		serveDone:   make(chan struct{}),
@@ -99,7 +101,7 @@ func (s *server) handle(conn net.Conn) {
 
 	// 握手自己带时限（secure.HandshakeTimeout），失败在这里是常态：端口扫描、
 	// 旧版本节点、组播里的误连都会走到这一步。所以只记 Debug，不刷 Info。
-	sc, err := secure.Accept(conn, s.me)
+	sc, err := secure.Accept(conn, s.me, s.local)
 	if err != nil {
 		slog.Debug("handshake failed", "addr", conn.RemoteAddr(), "err", err)
 		return

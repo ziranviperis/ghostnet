@@ -62,6 +62,20 @@ func (p Peer) LastSeen() time.Time {
 	return newest
 }
 
+// Online 判断这个节点最近是否还在广播。
+//
+// 只看 announce 来源的地址。手动添加的地址永不于过期，它留在表里只说明用户登记过
+// 这个节点，不说明对端此刻在线——用「是否在表里」当在线判据，会让手动节点永远显示
+// 在线，哪怕对方早就关机。
+func (p Peer) Online(now time.Time, timeout time.Duration) bool {
+	for _, ep := range p.Endpoints {
+		if ep.Source == SourceAnnounce && now.Sub(ep.LastSeen) < timeout {
+			return true
+		}
+	}
+	return false
+}
+
 // Candidates 返回按优先级排好的可拨号地址。
 //
 // 顺序是「announce 优先，其次 manual」；同一来源内按新鲜度降序——越晚听到的越可能

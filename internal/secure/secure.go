@@ -34,7 +34,11 @@ import (
 const (
 	// Version 是本包的会话协议版本。它与发现层的 Version 相互独立：两者会分别
 	// 演进，共用一个数字只会在下次改动时被迫一起动。
-	Version = 1
+	//
+	// 2 起握手之后要立刻交换 profile 帧。旧版本节点必须在这一步就被拒——否则它会
+	// 完成握手，然后我们会把它的聊天帧当成 profile 读，表现为「能连上、消息永远
+	// 收不到」，比直接拒绝糟糕得多。
+	Version = 2
 
 	// HandshakeTimeout 是整段握手的时限，比连接的 idle timeout 紧得多。
 	// 握手阶段每条消息都很便宜，一个连上就不说话的连接不该长期占住 goroutine。
@@ -77,6 +81,8 @@ var (
 	ErrFrameTooLarge = errors.New("secure: 帧长度超出上限")
 	// ErrHandshakeTooLarge 表示握手帧超过单帧上限。
 	ErrHandshakeTooLarge = errors.New("secure: 握手帧过大")
+	// ErrProfileTooLarge 表示 profile 帧超过上限。
+	ErrProfileTooLarge = errors.New("secure: profile 帧过大")
 	// ErrCounterExhausted 表示会话的 nonce 计数器已经用尽。
 	ErrCounterExhausted = errors.New("secure: 会话已用尽 nonce 空间")
 )
@@ -91,8 +97,9 @@ type Conn struct {
 	// bufio.Reader 会把那部分字节吃掉，第一条帧必然错位。
 	br *bufio.Reader
 
-	peerID  string
-	peerPub []byte
+	peerID      string
+	peerPub     []byte
+	peerProfile Profile
 
 	send, recv  cipher.AEAD
 	sendPrefix  [noncePrefixSize]byte
@@ -101,18 +108,20 @@ type Conn struct {
 	recvCounter uint64
 }
 
-// Dial 在一条已建立的连接上发起握手，认证对端并协商会话密钥。
+// Dial 在一条已建立的连接上发起握手，认证对端、协商会话密钥并交换档案。
 //
 // conn 由调用方拨号得到——本包不决定连哪里。expectID 非空时要求对端身份恰好等于
 // 它；为空表示"接受对端身份并回报"，手动连接只知道地址，属于后一种。注意空值只
 // 表示不限制，不表示没验证：身份自洽仍然由握手保证。
-func Dial(conn net.Conn, me *identity.Identity, expectID string) (*Conn, error) {
-	return dial(conn, me, expectID, rand.Reader, HandshakeTimeout)
+//
+// local 是本端要告诉对端的档案（名字与监听地址），在握手成功后立刻加密发出。
+func Dial(conn net.Conn, me *identity.Identity, expectID string, local Profile) (*Conn, error) {
+	return dial(conn, me, expectID, local, rand.Reader, HandshakeTimeout)
 }
 
-// Accept 在一条已接受的连接上回应握手。
-func Accept(conn net.Conn, me *identity.Identity) (*Conn, error) {
-	return accept(conn, me, rand.Reader, HandshakeTimeout)
+// Accept 在一条已接受的连接上回应握手，并交换档案。
+func Accept(conn net.Conn, me *identity.Identity, local Profile) (*Conn, error) {
+	return accept(conn, me, local, rand.Reader, HandshakeTimeout)
 }
 
 // PeerID 返回握手证实的对端身份。它来自"对方能签出正确的名字"，而不是自称。

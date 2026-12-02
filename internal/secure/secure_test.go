@@ -86,11 +86,11 @@ func handshakeConns(t *testing.T, idA, idB *identity.Identity) testSession {
 	}
 	ch := make(chan res, 1)
 	go func() {
-		c, err := accept(serverRaw, idB, rand.Reader, 3*time.Second)
+		c, err := accept(serverRaw, idB, Profile{}, rand.Reader, 3*time.Second)
 		ch <- res{c, err}
 	}()
 
-	client, err := dial(clientRaw, idA, idB.ID(), rand.Reader, 3*time.Second)
+	client, err := dial(clientRaw, idA, idB.ID(), Profile{}, rand.Reader, 3*time.Second)
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -206,7 +206,7 @@ func TestAcceptRejectsResponderFrameAsFirstMessage(t *testing.T) {
 		}
 	}()
 
-	_, err = accept(serverRaw, idB, rand.Reader, 2*time.Second)
+	_, err = accept(serverRaw, idB, Profile{}, rand.Reader, 2*time.Second)
 	if !errors.Is(err, ErrBadStep) {
 		t.Fatalf("期望 %v，实际 %v", ErrBadStep, err)
 	}
@@ -220,11 +220,11 @@ func TestTwoInitiatorsCannotHandshake(t *testing.T) {
 
 	errs := make(chan error, 2)
 	go func() {
-		_, err := dial(a, idA, "", rand.Reader, 2*time.Second)
+		_, err := dial(a, idA, "", Profile{}, rand.Reader, 2*time.Second)
 		errs <- err
 	}()
 	go func() {
-		_, err := dial(b, idB, "", rand.Reader, 2*time.Second)
+		_, err := dial(b, idB, "", Profile{}, rand.Reader, 2*time.Second)
 		errs <- err
 	}()
 
@@ -269,17 +269,21 @@ func TestInitiatorRejectsReplayedHelloAck(t *testing.T) {
 	recordedRaw, serverRaw := connectedPair(t)
 	rec := &recordingConn{Conn: recordedRaw}
 	go func() {
-		if _, err := accept(serverRaw, idB, rand.Reader, 3*time.Second); err != nil {
+		if _, err := accept(serverRaw, idB, Profile{}, rand.Reader, 3*time.Second); err != nil {
 			t.Logf("录制会话的响应方退出: %v", err)
 		}
 	}()
-	if _, err := dial(rec, idA, idB.ID(), rand.Reader, 3*time.Second); err != nil {
+	if _, err := dial(rec, idA, idB.ID(), Profile{}, rand.Reader, 3*time.Second); err != nil {
 		t.Fatalf("首次握手应当成功: %v", err)
 	}
 	captured := rec.snapshot()
-	if !bytes.HasSuffix(captured, []byte("\n")) {
-		t.Fatalf("录到的不是完整一行: %q", captured)
+	// 录到的是响应方写出的全部字节：helloAck 之后还有已加密的 profile 帧。
+	// 回放只取第一行，也就是那帧 helloAck。
+	nl := bytes.IndexByte(captured, '\n')
+	if nl < 0 {
+		t.Fatalf("没有录到完整的一行: %q", captured)
 	}
+	captured = captured[:nl+1]
 
 	// 再把这条 helloAck 原样回放给一个全新的发起方会话。
 	clientRaw, fakeRaw := connectedPair(t)
@@ -290,22 +294,24 @@ func TestInitiatorRejectsReplayedHelloAck(t *testing.T) {
 		_, _ = fakeRaw.Write(captured)
 	}()
 
-	_, err := dial(clientRaw, idA, idB.ID(), rand.Reader, 3*time.Second)
+	_, err := dial(clientRaw, idA, idB.ID(), Profile{}, rand.Reader, 3*time.Second)
 	if !errors.Is(err, ErrSignature) {
 		t.Fatalf("回放旧 helloAck 应当因签名失败被拒，实际: %v", err)
 	}
 }
 
-// fakeResponder 扮演响应方：读 hello，按 mutate 篡改后回一帧 helloAck。
+// fakeResponder 扮演一个完整的响应方：读 hello，按 mutate 篡改后回一帧 helloAck，
+// 握手成功时继续走完 profile 交换。
 //
-// 它复用了被测代码的 transcript 与签名逻辑，因此矩阵里"原样通过"那一轮必须能让
-// 发起方握手成功——那是整个矩阵的锚点。少了它，每一条"应该失败"都可能只是因为
-// 夹具本身就不对。
+// 它复用了被测代码的 transcript、签名与派生逻辑，因此矩阵里"原样通过"那一轮必须能
+// 让发起方把整个会话建起来——那是整个矩阵的锚点。少了它，每一条"应该失败"都可能
+// 只是因为夹具本身就不对。
 func fakeResponder(t *testing.T, conn net.Conn, idR *identity.Identity, mutate func(*helloFrame)) {
 	t.Helper()
+	br := bufio.NewReader(conn)
 
 	var hello helloFrame
-	if err := readJSON(bufio.NewReader(conn), &hello); err != nil {
+	if err := readJSON(br, &hello); err != nil {
 		t.Logf("假响应方读 hello 失败: %v", err)
 		return
 	}
@@ -335,6 +341,27 @@ func fakeResponder(t *testing.T, conn net.Conn, idR *identity.Identity, mutate f
 	}
 	if err := writeJSON(conn, ack); err != nil {
 		t.Logf("假响应方写 helloAck 失败: %v", err)
+		return
+	}
+
+	// 被篡改过时发起方会直接放弃连接，这里的读失败是预期的。
+	var fin finishFrame
+	if err := readJSON(br, &fin); err != nil {
+		return
+	}
+
+	ks, err := agreeKeys(eph, hello.Eph, hello.Nonce, nonce, th)
+	if err != nil {
+		t.Logf("假响应方派生密钥失败: %v", err)
+		return
+	}
+	c, err := newConn(conn, br, hello.ID, hello.Pub, false, ks)
+	if err != nil {
+		t.Logf("假响应方建会话失败: %v", err)
+		return
+	}
+	if err := c.exchangeProfile(Profile{}); err != nil {
+		t.Logf("假响应方交换档案失败: %v", err)
 	}
 }
 
@@ -343,7 +370,7 @@ func dialAgainstFake(t *testing.T, idA, idR *identity.Identity, expectID string,
 	t.Helper()
 	clientRaw, serverRaw := connectedPair(t)
 	go fakeResponder(t, serverRaw, idR, mutate)
-	_, err := dial(clientRaw, idA, expectID, rand.Reader, 3*time.Second)
+	_, err := dial(clientRaw, idA, expectID, Profile{}, rand.Reader, 3*time.Second)
 	return err
 }
 
@@ -404,12 +431,12 @@ func TestInitiatorRejectsUnexpectedPeer(t *testing.T) {
 
 	clientRaw, serverRaw := connectedPair(t)
 	go func() {
-		if _, err := accept(serverRaw, idActual, rand.Reader, 3*time.Second); err != nil {
+		if _, err := accept(serverRaw, idActual, Profile{}, rand.Reader, 3*time.Second); err != nil {
 			t.Logf("响应方退出: %v", err)
 		}
 	}()
 
-	_, err := dial(clientRaw, idA, idWant.ID(), rand.Reader, 3*time.Second)
+	_, err := dial(clientRaw, idA, idWant.ID(), Profile{}, rand.Reader, 3*time.Second)
 	if !errors.Is(err, ErrUnexpectedPeer) {
 		t.Fatalf("期望 %v，实际 %v", ErrUnexpectedPeer, err)
 	}
@@ -424,7 +451,7 @@ func TestAcceptRejectsGarbage(t *testing.T) {
 		_, _ = b.Write([]byte("not json\n"))
 	}()
 
-	if _, err := accept(a, idA, rand.Reader, 2*time.Second); err == nil {
+	if _, err := accept(a, idA, Profile{}, rand.Reader, 2*time.Second); err == nil {
 		t.Fatal("收到非 JSON 首帧时应当失败")
 	}
 }
@@ -457,11 +484,11 @@ func TestReadMessageRejectsTamperedCiphertext(t *testing.T) {
 	}
 	ch := make(chan res, 1)
 	go func() {
-		c, err := accept(serverRaw, idB, rand.Reader, 3*time.Second)
+		c, err := accept(serverRaw, idB, Profile{}, rand.Reader, 3*time.Second)
 		ch <- res{c, err}
 	}()
 
-	client, err := dial(tc, idA, idB.ID(), rand.Reader, 3*time.Second)
+	client, err := dial(tc, idA, idB.ID(), Profile{}, rand.Reader, 3*time.Second)
 	if err != nil {
 		t.Fatalf("Dial: %v", err)
 	}
@@ -522,11 +549,113 @@ func TestHandshakeTimesOut(t *testing.T) {
 	a, _ := connectedPair(t)
 
 	start := time.Now()
-	_, err := accept(a, idA, rand.Reader, 150*time.Millisecond)
+	_, err := accept(a, idA, Profile{}, rand.Reader, 150*time.Millisecond)
 	if err == nil {
 		t.Fatal("无人应答时握手应当超时失败")
 	}
 	if elapsed := time.Since(start); elapsed > 3*time.Second {
 		t.Fatalf("超时用了 %v，明显超过设定的 150ms", elapsed)
+	}
+}
+
+// TestProfileIsExchanged 验证双方在握手之后互发档案，内容原样到达，且各自拿到的是
+// 对方的而不是自己的。
+func TestProfileIsExchanged(t *testing.T) {
+	idA, idB := newIdentity(t), newIdentity(t)
+	clientRaw, serverRaw := connectedPair(t)
+
+	clientProfile := Profile{
+		Name:      "alpha",
+		Endpoints: []ProfileEndpoint{{Network: "tcp", Addr: "172.16.181.165:9201"}},
+	}
+	serverProfile := Profile{Name: "beta"}
+
+	type res struct {
+		c   *Conn
+		err error
+	}
+	ch := make(chan res, 1)
+	go func() {
+		c, err := accept(serverRaw, idB, serverProfile, rand.Reader, 3*time.Second)
+		ch <- res{c, err}
+	}()
+
+	client, err := dial(clientRaw, idA, idB.ID(), clientProfile, rand.Reader, 3*time.Second)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	got := <-ch
+	if got.err != nil {
+		t.Fatalf("Accept: %v", got.err)
+	}
+
+	// 发起方看到的应当是响应方的档案。
+	seen := client.PeerProfile()
+	if seen.Name != "beta" {
+		t.Errorf("发起方看到的名字是 %q，期望 beta", seen.Name)
+	}
+	if len(seen.Endpoints) != 0 {
+		t.Errorf("响应方没有自报地址，却收到 %+v", seen.Endpoints)
+	}
+
+	// 响应方看到的应当是发起方的档案。
+	seenByServer := got.c.PeerProfile()
+	if seenByServer.Name != "alpha" {
+		t.Errorf("响应方看到的名字是 %q，期望 alpha", seenByServer.Name)
+	}
+	if len(seenByServer.Endpoints) != 1 || seenByServer.Endpoints[0].Addr != "172.16.181.165:9201" {
+		t.Errorf("响应方看到的地址不对：%+v", seenByServer.Endpoints)
+	}
+}
+
+// TestPeerProfileIsACopy 验证取档案拿到的是一份副本，改它不会影响会话内部状态。
+func TestPeerProfileIsACopy(t *testing.T) {
+	idA, idB := newIdentity(t), newIdentity(t)
+	clientRaw, serverRaw := connectedPair(t)
+
+	serverProfile := Profile{
+		Name:      "beta",
+		Endpoints: []ProfileEndpoint{{Network: "tcp", Addr: "1.2.3.4:9000"}},
+	}
+	go func() {
+		if _, err := accept(serverRaw, idB, serverProfile, rand.Reader, 3*time.Second); err != nil {
+			t.Logf("Accept: %v", err)
+		}
+	}()
+
+	client, err := dial(clientRaw, idA, idB.ID(), Profile{}, rand.Reader, 3*time.Second)
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+
+	first := client.PeerProfile()
+	first.Endpoints[0].Addr = "tampered"
+	first.Name = "tampered"
+
+	second := client.PeerProfile()
+	if second.Name == "tampered" || second.Endpoints[0].Addr == "tampered" {
+		t.Errorf("档案被外部改动影响了：%+v", second)
+	}
+}
+
+// TestProfileExchangeRejectsBusinessFrame 验证对方在第一帧发业务消息（而不是档案）时
+// 会被拒。
+//
+// 这是会话层与业务层的帧类型边界：0 号由会话层保留，业务类型从 1 开始。搞错的后果
+// 是会把一条聊天帧当档案解析，或者反过来。
+func TestProfileExchangeRejectsBusinessFrame(t *testing.T) {
+	idA, idB := newIdentity(t), newIdentity(t)
+	s := handshakeConns(t, idA, idB)
+
+	done := make(chan error, 1)
+	go func() { done <- s.client.exchangeProfile(Profile{}) }()
+
+	// 服务端在会话已建立之后发一条业务帧，客户端却还在等档案。
+	if err := s.server.WriteMessage(uint8(1), []byte("not-a-profile")); err != nil {
+		t.Fatalf("WriteMessage: %v", err)
+	}
+
+	if err := <-done; !errors.Is(err, ErrBadStep) {
+		t.Fatalf("期望 %v，实际 %v", ErrBadStep, err)
 	}
 }

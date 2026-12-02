@@ -24,7 +24,7 @@ func TestIdleConnectionIsClosed(t *testing.T) {
 	}
 
 	const idle = 150 * time.Millisecond
-	srv := newServer(ln, serverID, nil)
+	srv := newServer(ln, serverID, secure.Profile{}, nil)
 	srv.idleTimeout = idle
 
 	go srv.serve()
@@ -36,7 +36,7 @@ func TestIdleConnectionIsClosed(t *testing.T) {
 	}
 	defer conn.Close()
 
-	sc, err := secure.Dial(conn, clientID, serverID.ID())
+	sc, err := secure.Dial(conn, clientID, serverID.ID(), secure.Profile{})
 	if err != nil {
 		t.Fatalf("握手: %v", err)
 	}

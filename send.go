@@ -49,15 +49,16 @@ type endpointState struct {
 // 它带有跨消息的状态（每个地址的失败记录），因此必须用 newSender 构造并共享同一个
 // 实例——每条消息现造一个的话，失败冷却就永远不会生效。
 type sender struct {
-	me *identity.Identity
+	me    *identity.Identity
+	local secure.Profile
 
 	mu    sync.Mutex
 	state map[string]endpointState
 }
 
 // newSender 构造一个可在多个 goroutine 间共享的投递器。
-func newSender(me *identity.Identity) *sender {
-	return &sender{me: me, state: make(map[string]endpointState)}
+func newSender(me *identity.Identity, local secure.Profile) *sender {
+	return &sender{me: me, local: local, state: make(map[string]endpointState)}
 }
 
 // Send 把 body 投递给 to，按候选顺序逐个尝试，发完即关。
@@ -178,7 +179,7 @@ func (s *sender) deliver(ep peer.Endpoint, expectID, body string, timeout time.D
 	defer conn.Close()
 
 	// expectID 为空时表示接受对端身份（手动连接的情形）；非空则要求完全匹配。
-	sc, err := secure.Dial(conn, s.me, expectID)
+	sc, err := secure.Dial(conn, s.me, expectID, s.local)
 	if err != nil {
 		return fmt.Errorf("与 %s 认证失败（%v）", ep, err)
 	}
