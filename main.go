@@ -106,10 +106,15 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 	headless := cfg.headless || !stdinIsTTY()
 	slog.Info("ui ready", "headless", headless, "forced", cfg.headless)
 
+	// 出站发送只有一份实现，两个前端共用同一个函数值。这里构造一次而不是各处
+	// 现造：M2 的加密握手、手动连接都只改 sender 一处，而一旦 sender 带上状态
+	// （会话缓存、调试开关），两个实例就会各持一份，难以察觉。
+	sendFn := sender{me: cfg.id}.Send
+
 	var srv *server
 	var uiDone <-chan struct{}
 	if headless {
-		r := &repl{store: store, me: cfg.id, quit: cancel}
+		r := &repl{store: store, me: cfg.id, quit: cancel, sendFn: sendFn}
 		srv = newServer(ln, r.onMessage)
 		go r.watchPeers(ctx)
 		go r.run()
@@ -117,7 +122,7 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 		// uiDone 保持 nil，收尾时跳过等待。
 	} else {
 		srv = newServer(ln, nil)
-		uiDone = startTUI(ctx, cancel, cfg, store, srv)
+		uiDone = startTUI(ctx, cancel, cfg, store, srv, sendFn)
 	}
 
 	slog.Info("daemon starting",
@@ -187,9 +192,10 @@ const inboxSize = 64
 
 // startTUI 启动全屏界面。它在后台运行，界面退出即视为请求整体停止。
 //
-// 返回的通道在界面完全退出、终端状态恢复之后关闭。调用方必须等到它关闭才能
-// 返回——进程一旦结束，界面没做完的终端恢复就再也没有机会执行了。
-func startTUI(ctx context.Context, cancel context.CancelFunc, cfg daemonConfig, store *peer.Store, srv *server) <-chan struct{} {
+// sendFn 是出站投递的实现，由调用方构造后注入——界面自己不拨号，也就不需要知道
+// 将来的加密握手。返回的通道在界面完全退出、终端状态恢复之后关闭；调用方必须
+// 等到它关闭才能返回，进程一旦结束，界面没做完的终端恢复就再也没有机会执行了。
+func startTUI(ctx context.Context, cancel context.CancelFunc, cfg daemonConfig, store *peer.Store, srv *server, sendFn func(peer.Peer, string) error) <-chan struct{} {
 	// 全屏界面独占终端，日志必须先离开 stderr：一行日志就足以让输入行错位。
 	restore := redirectLogsToConfigFile()
 
@@ -210,6 +216,7 @@ func startTUI(ctx context.Context, cancel context.CancelFunc, cfg daemonConfig, 
 		Store:    store,
 		Inbox:    inbox,
 		Quit:     cancel,
+		Send:     sendFn,
 	})
 	prog := tea.NewProgram(model, tea.WithAltScreen())
 

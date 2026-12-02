@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"strings"
@@ -13,12 +14,6 @@ import (
 	"github.com/ziranviperis/ghostnet/internal/identity"
 	"github.com/ziranviperis/ghostnet/internal/peer"
 	"github.com/ziranviperis/ghostnet/internal/protocol"
-)
-
-// 出站连接的超时：局域网里对端应该秒回，3 秒不通就是真不通。
-const (
-	dialTimeout  = 3 * time.Second
-	writeTimeout = 3 * time.Second
 )
 
 // minPeerKeyLen 是通过 ID 前缀选中节点时要求的最短长度，避免一个字符匹配到一堆人。
@@ -42,18 +37,28 @@ func stdinIsTTY() bool {
 // 它同时被多个 goroutine 调用（每个入站连接一个、节点监看一个、用户输入一个），
 // 因此所有对 stdout 的写入都必须经过 printLine 加锁，否则多行输出会交织在一起。
 type repl struct {
-	store *peer.Store
-	me    *identity.Identity
-	quit  func() // 请求整体停止（/quit 用它取消 ctx）
+	store  *peer.Store
+	me     *identity.Identity
+	quit   func()                                // 请求整体停止（/quit 用它取消 ctx）
+	sendFn func(to peer.Peer, body string) error // 拨号并投递，REPL 不碰 net.Dial
+
+	// out 是唯一的输出目标，nil 表示 os.Stdout。只有测试会设置它，
+	// 用来把输出接走做断言；生产路径保持 nil。
+	out io.Writer
 
 	mu sync.Mutex
 }
 
-// printLine 是唯一的 stdout 写入口，加锁保证整行原子。
+// printLine 是唯一的输出写入口，加锁保证整行原子。
 func (r *repl) printLine(a ...any) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	fmt.Println(a...)
+
+	out := r.out
+	if out == nil {
+		out = os.Stdout
+	}
+	fmt.Fprintln(out, a...)
 }
 
 // onMessage 打印一条入站消息。作为 server 的回调，在连接 goroutine 里被调用。
@@ -195,7 +200,7 @@ func (r *repl) handleMsg(rest string) {
 		r.printLine(err.Error())
 		return
 	}
-	r.send(target, strings.TrimSpace(text))
+	r.deliver(target, strings.TrimSpace(text))
 }
 
 // findPeer 按 ID 前缀或名字查找唯一节点。
@@ -229,25 +234,20 @@ func (r *repl) findPeer(key string) (peer.Peer, error) {
 	}
 }
 
-// send 向一个节点投递一条消息。
+// deliver 通过注入的发送函数投递一条消息，并把结果打印出来。
 //
-// 每条消息单独建连、发完即关：MVP 阶段不维护连接池，也就不需要处理重连、
-// 心跳、对端掉线这些事情。局域网里多一次握手的开销可以忽略。
-func (r *repl) send(target peer.Peer, text string) {
-	conn, err := net.DialTimeout("tcp", target.Addr, dialTimeout)
-	if err != nil {
-		r.printLine(fmt.Sprintf("发送失败：连不上 %s（%v）", target.Addr, err))
-		return
-	}
-	defer conn.Close()
-
-	if err := conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
-		r.printLine(fmt.Sprintf("发送失败：%v", err))
+// 拨号与写帧都在注入的函数里完成：REPL 与全屏界面共用同一份实现，将来的加密
+// 握手也只需要改那一处。
+func (r *repl) deliver(target peer.Peer, text string) {
+	// 生产路径一定注入了 sendFn（见 main.go 的 runDaemon）。这里是防将来新增的
+	// 调用方或测试漏配：裸 nil 调用会 panic，而它常常发生在连接 goroutine 里，
+	// 一次漏配就是整个进程消失在一个和发送毫无关系的堆栈上。
+	if r.sendFn == nil {
+		r.printLine("发送失败：发送功能未初始化")
 		return
 	}
 
-	msg := protocol.Message{Type: "chat", From: r.me.ID(), Body: text}
-	if err := protocol.WriteMessage(conn, msg); err != nil {
+	if err := r.sendFn(target, text); err != nil {
 		r.printLine(fmt.Sprintf("发送失败：%v", err))
 		return
 	}

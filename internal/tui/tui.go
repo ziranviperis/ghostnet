@@ -9,7 +9,7 @@
 package tui
 
 import (
-	"net"
+	"errors"
 	"sort"
 	"strings"
 	"time"
@@ -19,7 +19,6 @@ import (
 
 	"github.com/ziranviperis/ghostnet/internal/identity"
 	"github.com/ziranviperis/ghostnet/internal/peer"
-	"github.com/ziranviperis/ghostnet/internal/protocol"
 )
 
 // IncomingMsg 是一条收到的消息。展示用的名字由界面自己从节点表反查，网络层
@@ -86,6 +85,11 @@ type Deps struct {
 	Store    *peer.Store        // 只读，周期性取快照
 	Inbox    <-chan IncomingMsg // 网络层投递入站消息
 	Quit     func()             // 请求整个 daemon 停止
+
+	// Send 把一条消息投递给目标节点。拨号、超时、以及将来的加密握手都在这个
+	// 函数里，界面只负责把返回的错误变成一行提示——它不碰 net.Dial，也不碰
+	// internal/secure。调用发生在 tea.Cmd 的 goroutine 里，因此允许阻塞。
+	Send func(to peer.Peer, body string) error
 }
 
 // focus 表示当前按键落在哪个区域。
@@ -124,7 +128,17 @@ type Model struct {
 //
 // 初始焦点放在输入框：绝大多数时候用户是在跟当前选中的节点说话，而节点会在
 // 第一轮 tick 之后自动选中第一个。
+//
+// 未设置 Deps.Send 时兜底为一个返回错误的实现，见函数内注释。
 func New(d Deps) Model {
+	// 发送函数是在 tea.Cmd 的 goroutine 里被调用的，漏设时就是一次 nil 调用：
+	// panic 发生在后台 goroutine，整个进程随之中止，堆栈里也看不出是哪个依赖
+	// 没配。兜底成返回错误的实现，让"缺配置"表现为状态栏上的一行提示，而不是
+	// 一次事后难以定位的崩溃。
+	if d.Send == nil {
+		d.Send = func(peer.Peer, string) error { return errors.New("发送功能未初始化") }
+	}
+
 	ti := textinput.New()
 	ti.Placeholder = "输入消息…"
 	ti.CharLimit = 1024
@@ -320,7 +334,8 @@ func (m *Model) scrollChat(delta int) {
 
 // send 把输入框里的文本发给当前选中的节点。
 //
-// 真正的拨号在网络里进行，否则一次 3 秒的连接超时会让整个界面卡住 3 秒。
+// 真正的拨号在注入的 Deps.Send 里进行，否则一次 3 秒的连接超时会让整个界面
+// 卡住 3 秒。
 func (m Model) send() (tea.Model, tea.Cmd) {
 	text := strings.TrimSpace(m.input.Value())
 	if text == "" {
@@ -343,23 +358,13 @@ func (m Model) send() (tea.Model, tea.Cmd) {
 	m.chatTop = -1 // 发完自动跳到底部
 	m.setStatus("发送中…", statusInfo)
 
-	selfID := m.deps.SelfID
+	// 拨号与投递都在注入的 Send 里完成，界面不接触 net.Dial；这里只把它塞进
+	// tea.Cmd，让阻塞发生在事件循环之外。先取出函数值，避免闭包拖住整个 Model。
+	send := m.deps.Send
 	return m, func() tea.Msg {
-		err := sendChat(target.Addr, selfID, text)
+		err := send(target, text)
 		return sentMsg{toID: target.ID, body: text, at: at, err: err}
 	}
-}
-
-// sendChat 用一次短连接投递一条消息。
-func sendChat(addr, from, body string) error {
-	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-
-	_ = conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
-	return protocol.WriteMessage(conn, protocol.Message{Type: "chat", From: from, Body: body})
 }
 
 // setStatus 更新状态栏文字与颜色。
