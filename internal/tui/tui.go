@@ -1,4 +1,4 @@
-// Package tui 提供 daemon 的全屏交互界面。
+// Package tui 提供全屏交互界面。
 //
 // 它与外部世界只有一个方向的耦合：网络事件先进一个有缓冲的 channel，界面再用
 // tea.Cmd 逐个取出来。刻意不用 tea.Program.Send——那个调用在程序退出后会永久
@@ -104,7 +104,7 @@ type Deps struct {
 	Port     uint16
 	Store    *peer.Store        // 只读，周期性取快照
 	Inbox    <-chan IncomingMsg // 网络层投递入站消息
-	Quit     func()             // 请求整个 daemon 停止
+	Quit     func()             // 请求整个进程停止
 
 	// OnlineTimeout 是一个节点静默多久之后算离线。
 	//

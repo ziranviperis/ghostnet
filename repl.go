@@ -31,7 +31,7 @@ func stdinIsTTY() bool {
 	return fi.Mode()&os.ModeCharDevice != 0
 }
 
-// repl 是 daemon 的命令行交互层：读 stdin 上的命令、打印入站消息、显示节点变化。
+// repl 是行式交互层：读 stdin 上的命令、打印入站消息、显示节点变化。
 //
 // 它同时被多个 goroutine 调用（每个入站连接一个、节点监看一个、用户输入一个），
 // 因此所有对 stdout 的写入都必须经过 printLine 加锁，否则多行输出会交织在一起。
@@ -142,7 +142,7 @@ func (r *repl) watchPeers(ctx context.Context) {
 // stdin 上的阻塞读无法被 ctx 取消，所以这个函数不保证在 ctx 取消时返回；
 // 进程退出时它随进程一起结束，调用方不应等待它。
 func (r *repl) run() {
-	r.printLine("ghostnet daemon started")
+	r.printLine("ghostnet started")
 	r.printLine("  /peers              列出当前发现的节点")
 	r.printLine("  /msg <id|name> <文本>  给某个节点发一条消息")
 	r.printLine("  /connect <ip:port>  手动连接一个节点（组播失效时用）")

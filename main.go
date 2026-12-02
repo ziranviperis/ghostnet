@@ -2,13 +2,10 @@ package main
 
 import (
 	"context"
-	"errors"
-	"flag"
 	"fmt"
 	"log/slog"
 	"net"
 	"os"
-	"os/signal"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -20,69 +17,14 @@ import (
 	"github.com/ziranviperis/ghostnet/internal/identity"
 	"github.com/ziranviperis/ghostnet/internal/peer"
 	"github.com/ziranviperis/ghostnet/internal/protocol"
-	"github.com/ziranviperis/ghostnet/internal/secure"
 	"github.com/ziranviperis/ghostnet/internal/transport"
 	"github.com/ziranviperis/ghostnet/internal/tui"
 )
 
-const defaultAddr = "127.0.0.1:9000"
-
-// defaultPort 是 daemon 默认广播并监听的端口，必须与 defaultAddr 里的端口一致。
-const defaultPort = 9000
-
-// ListenOn 在 addr 上监听 TCP，对每条连接先完成握手再接收消息，直到 listener
-// 被关闭。它是 listen 子命令的实现，也是"只用 TCP、不跑发现层"时的最小服务端。
-func ListenOn(id *identity.Identity, addr string) error {
-	ln, err := transport.Listen(transport.Endpoint{Network: transport.NetworkTCP, Addr: addr})
-	if err != nil {
-		return err
-	}
-
-	srv := newServer(ln, id, secure.Profile{}, func(_ peer.Reach, m protocol.Message) {
-		// 正文不进日志：加密只保护线路，日志里躺着明文等于白干。
-		slog.Info("received message", "type", m.Type, "peer", m.From, "bytes", len(m.Body))
-	})
-	defer srv.shutdown()
-
-	return srv.serve()
-}
-
-// Listen 在默认地址上监听 TCP，失败只记日志。
-func Listen(id *identity.Identity) {
-	if err := ListenOn(id, defaultAddr); err != nil {
-		slog.Error("listen failed", "err", err)
-	}
-}
-
-// Dial 连接默认地址，完成握手后发一条 greeting。
+// serviceConfig 是一次运行的参数：身份、展示名、端口，以及三个开关。
 //
-// 它是一条双向探针：既确认对端可达，也确认对方确实是它自称的那个身份——握手失败
-// 会明确报出来，而不是像过去那样只要端口开着就算成功。
-func Dial(id *identity.Identity) {
-	conn, err := transport.Dial(transport.Endpoint{Network: transport.NetworkTCP, Addr: defaultAddr}, dialTimeout)
-	if err != nil {
-		slog.Error("dial failed", "addr", defaultAddr, "err", err)
-		return
-	}
-	defer conn.Close()
-
-	// 期望身份留空：这里只是探活，接受对端是谁并把它打印出来。
-	sc, err := secure.Dial(conn, id, "", secure.Profile{})
-	if err != nil {
-		slog.Error("handshake failed", "addr", defaultAddr, "err", err)
-		return
-	}
-	defer sc.Close()
-
-	slog.Info("peer authenticated", "addr", defaultAddr, "peer", sc.PeerID())
-
-	if err := sc.WriteMessage(uint8(protocol.TypeGreeting), []byte("Hello, server!")); err != nil {
-		slog.Error("write failed", "addr", defaultAddr, "err", err)
-	}
-}
-
-// daemonConfig 是 daemon 子命令解析出来的参数。
-type daemonConfig struct {
+// 它由 cli.go 在读完配置之后装好，此后本文件不再关心配置是从哪儿来的。
+type serviceConfig struct {
 	id   *identity.Identity
 	name string
 	port uint16
@@ -91,9 +33,6 @@ type daemonConfig struct {
 	// 所以这个开关只在"终端里但想要行式交互"时才需要。
 	headless bool
 
-	// debug 把日志级别切到 Debug。
-	debug bool
-
 	// noHistory 关闭聊天记录与手动节点表的落盘。
 	//
 	// 默认开启：绝大多数人期望重启之后记录还在。关闭时连目录都不会被创建，
@@ -101,12 +40,12 @@ type daemonConfig struct {
 	noHistory bool
 }
 
-// runDaemon 启动发现层、TCP 监听与命令行交互，阻塞直到 ctx 被取消或任一层出错。
+// runService 启动发现层、TCP 监听与命令行交互，阻塞直到 ctx 被取消或任一层出错。
 //
 // 收尾顺序：ctx 取消后先停监听（不再接新连接、关闭已建立的连接），再等发现层
 // 把 socket 关干净，最后等全屏界面恢复完终端状态才返回。REPL 的 stdin 读无法
 // 取消，是这里唯一不等待的 goroutine——它随进程结束一起消失。
-func runDaemon(ctx context.Context, cfg daemonConfig) error {
+func runService(ctx context.Context, cfg serviceConfig) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -122,7 +61,7 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 	ann := discovery.NewAnnounce(cfg.id, cfg.name, cfg.port)
 
 	// 落盘：启用时打开存储并恢复手动节点，关闭时连目录都不碰。
-	// 任何一步失败都只降级成"这次不记录"，不阻止 daemon 启动。
+	// 任何一步失败都只降级成"这次不记录"，不阻止服务启动。
 	hist := openHistory(cfg.noHistory, store)
 
 	// 决定交互方式。stdin 不是终端时（管道喂命令、重定向输出、跑在服务里）
@@ -131,7 +70,7 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 	slog.Info("ui ready", "headless", headless, "forced", cfg.headless)
 
 	// 出站发送只有一份实现，两个前端共用同一个函数值。这里构造一次而不是各处
-	// 现造：M2 的加密握手、手动连接都只改 sender 一处，而 sender 现在带上了每个
+	// 现造：加密握手、手动连接都只改 sender 一处，而 sender 现在带上了每个
 	// 地址的失败记录——每条消息现造一个的话，失败冷却永远不会生效。
 	// 拿不到网卡只影响"对端能不能反过来连我们"，不该阻止启动：发现层自己还会
 	// 再枚举一次，那一次失败会让它报出更有意义的信息。
@@ -192,15 +131,12 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 		}
 	}
 
-	var srv *server
+	srv := newServer(ln, cfg.id, local, nil)
+	// 行式界面没有接管终端，也就没有需要收尾的终端状态，uiDone 保持 nil，
+	// 收尾时跳过等待。
 	var uiDone <-chan struct{}
-	if headless {
-		srv = newServer(ln, cfg.id, local, nil)
-		// 行式界面没有接管终端，也就没有需要收尾的终端状态，
-		// uiDone 保持 nil，收尾时跳过等待。
-	} else {
-		srv = newServer(ln, cfg.id, local, nil)
-		uiDone = startTUI(ctx, cancel, cfg, store, srv, inbox, uiDeps{
+	if !headless {
+		uiDone = startTUI(ctx, cancel, cfg, store, inbox, uiDeps{
 			send:    sendFn,
 			connect: connectFn,
 			history: historyLoader(hist),
@@ -214,7 +150,7 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 		deliver(r, m)
 	}
 
-	slog.Info("daemon starting",
+	slog.Info("service started",
 		"id", ann.ID,
 		"name", ann.Name,
 		"port", ann.Port,
@@ -296,13 +232,13 @@ type uiDeps struct {
 
 // startTUI 启动全屏界面。它在后台运行，界面退出即视为请求整体停止。
 //
-// inbox 由调用方建好并负责往里投递——入站消息的落盘与分发都在 runDaemon 一处完成，
+// inbox 由调用方建好并负责往里投递——入站消息的落盘与分发都在 runService 一处完成，
 // 界面只是消费者。ui 是网络层注入的依赖：界面因此既不拨号、也不握过手，更不需要
 // 知道自己接的是不是 TCP。
 //
 // 返回的通道在界面完全退出、终端状态恢复之后关闭；调用方必须等到它关闭才能返回，
 // 进程一旦结束，界面没做完的终端恢复就再也没有机会执行了。
-func startTUI(ctx context.Context, cancel context.CancelFunc, cfg daemonConfig, store *peer.Store, srv *server, inbox <-chan tui.IncomingMsg, ui uiDeps) <-chan struct{} {
+func startTUI(ctx context.Context, cancel context.CancelFunc, cfg serviceConfig, store *peer.Store, inbox <-chan tui.IncomingMsg, ui uiDeps) <-chan struct{} {
 	// 全屏界面独占终端，日志必须先离开 stderr：一行日志就足以让输入行错位。
 	restore := redirectLogsToConfigFile()
 
@@ -364,108 +300,12 @@ func redirectLogsToConfigFile() func() {
 	return restore
 }
 
-// parseDaemon 解析 daemon 子命令的参数，并把参数收敛到 announce 能接受的范围内。
-func parseDaemon(args []string, id *identity.Identity) (daemonConfig, error) {
-	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
-	name := fs.String("name", defaultName(id), "本节点的展示名")
-	port := fs.Int("port", defaultPort, "对端可访问的 TCP 端口，随 announce 一起广播")
-	headless := fs.Bool("headless", false, "强制使用行式 REPL（stdin 非终端时会自动降级）")
-	debug := fs.Bool("debug", false, "输出 Debug 级日志，包含每轮广播的噪音")
-	noHistory := fs.Bool("no-history", false, "不把聊天记录与手动节点写入磁盘")
-
-	if err := fs.Parse(args); err != nil {
-		return daemonConfig{}, err
-	}
-	if *port < 1 || *port > 65535 {
-		return daemonConfig{}, fmt.Errorf("port out of range: %d", *port)
-	}
-	if len(*name) > discovery.MaxNameLen {
-		return daemonConfig{}, fmt.Errorf("name too long: %d bytes, max %d", len(*name), discovery.MaxNameLen)
-	}
-
-	return daemonConfig{
-		id:        id,
-		name:      *name,
-		port:      uint16(*port),
-		headless:  *headless,
-		debug:     *debug,
-		noHistory: *noHistory,
-	}, nil
-}
-
-// defaultName 返回默认展示名：主机名，取不到时退回身份 ID 的短形式。
-func defaultName(id *identity.Identity) string {
-	if host, err := os.Hostname(); err == nil && host != "" {
-		return host
-	}
-	return identity.ShortID(id.ID())
-}
-
-// usage 打印子命令列表。
-func usage() {
-	fmt.Println("usage: ghostnet <start|listen|dial|daemon>")
-}
-
-// main 程序入口：初始化日志，再按命令行参数分发到各子命令。
-//
-// start 是正常用法，它自己负责身份与配置的引导；其余子命令是低层入口，先加载身份
-// 再按参数行事。
+// main 程序入口：初始化日志，然后交给 run。
 func main() {
 	setupLogging()
 
-	if len(os.Args) < 2 {
-		usage()
-		return
-	}
-
-	if os.Args[1] == "start" {
-		err := runStart(os.Args[2:])
-		if errors.Is(err, flag.ErrHelp) {
-			// -h / --help 是用户的正常请求，flag 包用它来中断解析。
-			return
-		}
-		if err != nil {
-			slog.Error("start failed", "err", err)
-			os.Exit(1)
-		}
-		slog.Info("stopped")
-		return
-	}
-
-	id, err := identity.LoadOrCreate()
-	if err != nil {
-		slog.Error("load or create identity failed", "err", err)
+	if err := run(os.Args[1:]); err != nil {
+		slog.Error("启动失败", "err", err)
 		os.Exit(1)
-	}
-	slog.Info("identity loaded", "id", id.ID())
-
-	switch os.Args[1] {
-	case "listen":
-		Listen(id)
-	case "dial":
-		Dial(id)
-	case "daemon":
-		cfg, err := parseDaemon(os.Args[2:], id)
-		if err != nil {
-			// -h / --help 是用户的正常请求，flag 包用它来中断解析。
-			// 这不是错误，不该打 ERROR 日志、也不该用非零码退出。
-			if errors.Is(err, flag.ErrHelp) {
-				return
-			}
-			slog.Error("bad daemon arguments", "err", err)
-			os.Exit(2)
-		}
-		setLogLevel(cfg.debug)
-
-		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-		defer stop()
-
-		if err := runDaemon(ctx, cfg); err != nil {
-			slog.Error("daemon stopped", "err", err)
-			os.Exit(1)
-		}
-		slog.Info("daemon stopped")
-	default:
-		usage()
 	}
 }

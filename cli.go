@@ -17,7 +17,95 @@ import (
 	"github.com/ziranviperis/ghostnet/internal/identity"
 )
 
-// runStart 是 start 子命令的实现：先把「我是谁」弄清楚并落盘，再进界面。
+// usageText 是 --help 的全文。
+//
+// 只有一条命令，所以这里不需要"子命令列表"：第一行就是唯一的用法，后面是参数。
+// 它写在参数解析旁边，加一个参数就得顺手改这里，两处挨着才不容易漏。
+const usageText = `GHostNet —— 零配置的局域网 P2P 聊天工具
+
+用法:
+  ghostnet [--参数]
+
+第一次运行会问一次用户名，之后一律从配置文件读。端口也来自配置文件。
+
+参数:
+  --name <名字>   把展示名改成这个并写回配置；留空或与当前相同则什么也不改
+  --headless      强制行式 REPL（stdin 不是终端时会自动降级，无需手动指定）
+  --debug         输出 Debug 级日志，包含每轮广播的细节
+  --no-history    不把聊天记录与手动节点写入磁盘（连目录都不会创建）
+`
+
+// options 是命令行解析出来的开关。
+type options struct {
+	// name 为空表示"命令行没有要求改名"。
+	//
+	// 空值不表达任何意图：名字不是端口，把它照字面写回去只会抹掉已有的名字。
+	// 所以"给了空串"与"没给这个参数"在这里是同一件事。
+	name string
+
+	// headless 强制使用行式 REPL。默认情况下 stdin 不是终端时也会自动降级，
+	// 所以这个开关只在"在终端里、但想要行式交互"时才需要。
+	headless bool
+
+	// debug 把日志级别切到 Debug。
+	debug bool
+
+	// noHistory 关闭聊天记录与手动节点表的落盘。
+	//
+	// 默认开启：绝大多数人期望重启之后记录还在。关闭时连目录都不会被创建，
+	// 因此不会留下任何痕迹。
+	noHistory bool
+}
+
+// parseFlags 解析参数，并给 flag 包配上自己的用法说明。
+func parseFlags(args []string) (options, error) {
+	// -h / --help 自己处理，不走 flag 包：它以错误的形式回报帮助请求，而且会把
+	// 用法说明写到 stderr。用户主动要看的帮助属于正常输出，应该留在 stdout。
+	if wantsHelp(args) {
+		fmt.Fprint(os.Stdout, usageText)
+		return options{}, flag.ErrHelp
+	}
+
+	fs := flag.NewFlagSet("ghostnet", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	fs.Usage = func() { fmt.Fprint(os.Stderr, usageText) }
+
+	name := fs.String("name", "", "把展示名改成这个并写回配置")
+	headless := fs.Bool("headless", false, "强制使用行式 REPL")
+	debug := fs.Bool("debug", false, "输出 Debug 级日志")
+	noHistory := fs.Bool("no-history", false, "不把聊天记录与手动节点写入磁盘")
+
+	if err := fs.Parse(args); err != nil {
+		return options{}, err
+	}
+	if fs.NArg() > 0 {
+		// 位置参数在过去是子命令。现在一个都没有了，静默忽略只会让人以为它生效了。
+		return options{}, fmt.Errorf("不认识的参数 %q（用法见 ghostnet --help）", fs.Arg(0))
+	}
+
+	return options{
+		name:      *name,
+		headless:  *headless,
+		debug:     *debug,
+		noHistory: *noHistory,
+	}, nil
+}
+
+// wantsHelp 判断参数里有没有 -h / --help。
+//
+// 只扫参数本身，不尝试解析：这里要回答的是"用户是不是在要帮助"，而不是"这些参数
+// 合法吗"。参数里出现多个时以第一个为准，由 flag 包在后面负责报错。
+func wantsHelp(args []string) bool {
+	for _, a := range args {
+		switch a {
+		case "-h", "--help", "-help":
+			return true
+		}
+	}
+	return false
+}
+
+// run 是程序的唯一入口：先把「我是谁」弄清楚并落盘，再进界面。
 //
 // 整个过程在进入全屏界面之前把每一步打印在命令行上：配置从哪儿读、身份是新建还是
 // 加载、加密套件是什么、端口与组播组是哪个。每一行都对应一件真的做过的事——把它们
@@ -25,14 +113,14 @@ import (
 //
 // 这里刻意没有 --port：端口是固定值，正常情况下用户不需要知道它的存在。名字也只
 // 在第一次（或显式 --name）时才有交互。
-func runStart(args []string) error {
-	fs := flag.NewFlagSet("start", flag.ContinueOnError)
-	name := fs.String("name", "", "修改展示名并写入配置")
-	debug := fs.Bool("debug", false, "输出 Debug 级日志，包含每轮广播的噪音")
-	headless := fs.Bool("headless", false, "强制使用行式 REPL（stdin 非终端时会自动降级）")
-	noHistory := fs.Bool("no-history", false, "不把聊天记录与手动节点写入磁盘")
-
-	if err := fs.Parse(args); err != nil {
+func run(args []string) error {
+	opts, err := parseFlags(args)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			// -h / --help 是用户的正常请求，flag 包用它来中断解析。不是错误，
+			// 不该打 ERROR 日志、也不该用非零码退出。
+			return nil
+		}
 		return err
 	}
 
@@ -74,23 +162,24 @@ func runStart(args []string) error {
 	}
 
 	changed := !found
-	if cfg.Name == "" {
+	name, renamed := resolveName(cfg.Name, opts.name)
+	if name == "" {
 		// 只说明"没设置"，具体问什么交给紧接着的提示行——否则同一个信息会出现三遍。
 		boot.step("显示名称", "state", "未设置")
 		picked, err := askName(defaultName(id), interactive, os.Stdin)
 		if err != nil {
 			return err
 		}
-		cfg.Name = picked
+		name = picked
+		renamed = true
+	}
+	if len(name) > discovery.MaxNameLen {
+		return fmt.Errorf("名字太长：%d 字节，上限 %d", len(name), discovery.MaxNameLen)
+	}
+	if renamed {
 		changed = true
 	}
-	if *name != "" && strings.TrimSpace(*name) != cfg.Name {
-		if len(*name) > discovery.MaxNameLen {
-			return fmt.Errorf("名字太长：%d 字节，上限 %d", len(*name), discovery.MaxNameLen)
-		}
-		cfg.Name = strings.TrimSpace(*name)
-		changed = true
-	}
+	cfg.Name = name
 	boot.step("显示名称", "name", cfg.Name)
 
 	if cfg.Port == 0 {
@@ -99,7 +188,7 @@ func runStart(args []string) error {
 	}
 	boot.step("监听端口", "port", cfg.Port, "dual_stack", true)
 	boot.step("发现组播", "group", discovery.Group, "port", discovery.Port)
-	boot.step("历史记录", "enabled", !*noHistory)
+	boot.step("历史记录", "enabled", !opts.noHistory)
 
 	// 落盘放在最后一步：前面任何一步失败都不会留下半个配置。
 	if changed {
@@ -112,23 +201,37 @@ func runStart(args []string) error {
 	boot.pause()
 	slog.Info("正在启动发现层与消息服务")
 
-	setLogLevel(*debug)
+	setLogLevel(opts.debug)
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer stop()
 
-	dconf := daemonConfig{
+	sconf := serviceConfig{
 		id:        id,
 		name:      cfg.Name,
 		port:      cfg.Port,
-		headless:  *headless,
-		debug:     *debug,
-		noHistory: *noHistory,
+		headless:  opts.headless,
+		noHistory: opts.noHistory,
 	}
-	if err := runDaemon(ctx, dconf); err != nil {
+	if err := runService(ctx, sconf); err != nil {
 		return fmt.Errorf("启动失败：%w（若提示端口被占用，可能已有一个 ghostnet 在运行）", err)
 	}
+	// 只有真正跑起来又正常收尾才走到这里。-h 之类在更早的分支就返回了，
+	// 不该在帮助文本后面再补一句"已退出"。
+	slog.Info("已退出")
 	return nil
+}
+
+// resolveName 决定这次要用哪个展示名，以及配置是否需要重写。
+//
+// 两条规则：命令行没给（空串）就沿用配置文件里的名字；给的与当前相同则什么也不做，
+// 否则每次带着 --name 启动都会重写一次配置文件。
+func resolveName(current, flagValue string) (name string, changed bool) {
+	flagValue = strings.TrimSpace(flagValue)
+	if flagValue == "" || flagValue == current {
+		return current, false
+	}
+	return flagValue, true
 }
 
 // ensureIdentity 读取身份，没有就新建。第二个返回值表示这次是不是新建的。
@@ -144,6 +247,14 @@ func ensureIdentity(dir string) (*identity.Identity, bool, error) {
 		return nil, false, fmt.Errorf("加载或生成身份: %w", err)
 	}
 	return id, !existed, nil
+}
+
+// defaultName 返回首次运行时提供的默认名字：主机名，取不到时退回身份 ID 的短形式。
+func defaultName(id *identity.Identity) string {
+	if host, err := os.Hostname(); err == nil && host != "" {
+		return host
+	}
+	return identity.ShortID(id.ID())
 }
 
 // askName 问一次展示名。

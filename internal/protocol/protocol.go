@@ -20,7 +20,10 @@ const (
 	// TypeChat 是聊天正文。
 	TypeChat Type = 1
 
-	// TypeGreeting 是 listen / dial 子命令用来探活的消息。
+	// TypeGreeting 是早期 listen / dial 探针用过的探活消息。
+	//
+	// 那两个子命令已经移除，现在没有任何帧在发送它——但这不妨碍它继续占着 2：
+	// 号码一旦在线路上出现过就不能回收，否则新旧节点会把同一条帧理解成不同的事。
 	TypeGreeting Type = 2
 )
 
