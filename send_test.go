@@ -11,6 +11,7 @@ import (
 	"github.com/ziranviperis/ghostnet/internal/peer"
 	"github.com/ziranviperis/ghostnet/internal/protocol"
 	"github.com/ziranviperis/ghostnet/internal/secure"
+	"github.com/ziranviperis/ghostnet/internal/transport"
 )
 
 // testIdentity 生成一个随机身份。
@@ -21,6 +22,19 @@ func testIdentity(t *testing.T) *identity.Identity {
 		t.Fatalf("生成密钥: %v", err)
 	}
 	return &identity.Identity{Priv: priv}
+}
+
+// peerAt 构造一个只挂一个地址的节点，模拟发现层刚报告过的对端。
+func peerAt(id, name, addr string) peer.Peer {
+	return peer.Peer{
+		ID:   id,
+		Name: name,
+		Endpoints: []peer.Endpoint{{
+			Endpoint: transport.Endpoint{Network: transport.NetworkTCP, Addr: addr},
+			Source:   peer.SourceManual,
+			LastSeen: time.Now(),
+		}},
+	}
 }
 
 // received 是假服务端收到的一条消息。
@@ -64,7 +78,7 @@ func TestSenderWritesChatFrame(t *testing.T) {
 		got <- received{typ: typ, from: sc.PeerID(), body: string(body)}
 	}()
 
-	to := peer.Peer{ID: serverID.ID(), Name: "alpha", Addr: ln.Addr().String()}
+	to := peerAt(serverID.ID(), "alpha", ln.Addr().String())
 	if err := (sender{me: clientID}).Send(to, "hello 世界"); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
@@ -108,7 +122,7 @@ func TestSenderRejectsWrongPeerIdentity(t *testing.T) {
 		_, _ = secure.Accept(conn, actualID)
 	}()
 
-	to := peer.Peer{ID: expectedID.ID(), Name: "alpha", Addr: ln.Addr().String()}
+	to := peerAt(expectedID.ID(), "alpha", ln.Addr().String())
 	err = (sender{me: clientID}).Send(to, "hi")
 	if err == nil {
 		t.Fatal("对端身份不符时投递应当失败")
@@ -133,7 +147,7 @@ func TestSenderReportsUnreachable(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	err = (sender{me: me}).Send(peer.Peer{ID: "peer", Addr: addr}, "hi")
+	err = (sender{me: me}).Send(peerAt("peer", "", addr), "hi")
 	if err == nil {
 		t.Fatal("往一个没有监听的地址发送应当失败")
 	}

@@ -18,7 +18,7 @@ func TestDeliverWithoutSendFuncReportsInsteadOfPanicking(t *testing.T) {
 	var buf bytes.Buffer
 	r := &repl{store: peer.NewStore(), out: &buf}
 
-	r.deliver(peer.Peer{ID: "abc", Name: "alpha", Addr: "127.0.0.1:1"}, "hi")
+	r.deliver(peer.Peer{ID: "abc", Name: "alpha"}, "hi")
 
 	got := buf.String()
 	if !strings.Contains(got, "发送失败") {
@@ -45,7 +45,7 @@ func TestDeliverGoesThroughInjectedFunc(t *testing.T) {
 		},
 	}
 
-	r.deliver(peer.Peer{ID: "abc", Name: "alpha", Addr: "127.0.0.1:1"}, "hi")
+	r.deliver(peer.Peer{ID: "abc", Name: "alpha"}, "hi")
 
 	if gotTo.ID != "abc" {
 		t.Errorf("投给 %q，期望 abc", gotTo.ID)

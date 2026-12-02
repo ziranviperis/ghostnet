@@ -17,6 +17,7 @@ import (
 
 	"github.com/ziranviperis/ghostnet/internal/discovery"
 	"github.com/ziranviperis/ghostnet/internal/peer"
+	"github.com/ziranviperis/ghostnet/internal/transport"
 )
 
 // 默认的广播间隔与节点超时。
@@ -231,11 +232,13 @@ func recvLoop(ctx context.Context, l *link, cfg Config) {
 		}
 
 		addr := net.JoinHostPort(src.IP.String(), strconv.Itoa(int(ann.Port)))
-		cfg.Store.Upsert(peer.Peer{
-			ID:       ann.ID,
-			Name:     ann.Name,
-			Addr:     addr,
-			LastSeen: time.Now(),
+		cfg.Store.Observe(peer.Observation{
+			ID:   ann.ID,
+			Name: ann.Name,
+			// 地址是从组播源 IP 推断出来的：IPv4 局域网里成立，跨网段和公网就不成立
+			// 了，那时必须靠 announce 显式携带地址（M3）。
+			Addr: transport.Endpoint{Network: transport.NetworkTCP, Addr: addr},
+			At:   time.Now(),
 		})
 		slog.Debug("beacon: peer seen",
 			"id", ann.ID,

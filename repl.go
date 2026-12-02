@@ -101,7 +101,7 @@ func (r *repl) watchPeers(ctx context.Context) {
 		if name == "" {
 			name = identity.ShortID(p.ID)
 		}
-		r.printLine(fmt.Sprintf("+ %s  %s  %s", identity.ShortID(p.ID), name, p.Addr))
+		r.printLine(fmt.Sprintf("+ %s  %s  %s", identity.ShortID(p.ID), name, primaryAddr(p)))
 	}
 
 	t := time.NewTicker(time.Second)
@@ -183,8 +183,16 @@ func (r *repl) printPeers() {
 			name = "-"
 		}
 		r.printLine(fmt.Sprintf("  %s  %-20s  %-22s  %s",
-			identity.ShortID(p.ID), name, p.Addr, time.Since(p.LastSeen).Truncate(time.Second)))
+			identity.ShortID(p.ID), name, primaryAddr(p), time.Since(p.LastSeen()).Truncate(time.Second)))
 	}
+}
+
+// primaryAddr 返回一个节点当前的首选地址，没有地址时给一个占位符。
+func primaryAddr(p peer.Peer) string {
+	if ep, ok := p.Primary(); ok {
+		return ep.Addr
+	}
+	return "-"
 }
 
 // handleMsg 处理 "/msg <id|name> <文本>"。

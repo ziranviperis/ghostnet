@@ -266,7 +266,7 @@ func (m Model) renderNodeCard(n node, selected bool, w int) []string {
 		right = unreadLabel(n.unread) + " "
 		rightStyle = base.Foreground(colPurple).Bold(true)
 	} else {
-		right = relTime(time.Since(n.peer.LastSeen)) + " "
+		right = relTime(time.Since(n.peer.LastSeen())) + " "
 	}
 
 	gap2 := w - lipgloss.Width(left) - lipgloss.Width(right)

@@ -398,7 +398,7 @@ func (m *Model) refresh() {
 		}
 	}
 	sort.Slice(offline, func(i, j int) bool {
-		return offline[i].LastSeen.After(offline[j].LastSeen)
+		return offline[i].LastSeen().After(offline[j].LastSeen())
 	})
 	if len(offline) > maxOfflineShown {
 		m.pruneKnown(onlineIDs, offline[maxOfflineShown:])
@@ -472,7 +472,7 @@ func (m *Model) pruneKnown(onlineIDs map[string]struct{}, dropped []peer.Peer) {
 	}
 	all := make([]kv, 0, len(m.known))
 	for id, p := range m.known {
-		all = append(all, kv{id: id, at: p.LastSeen})
+		all = append(all, kv{id: id, at: p.LastSeen()})
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].at.After(all[j].at) })
 	for i := maxKnown; i < len(all); i++ {

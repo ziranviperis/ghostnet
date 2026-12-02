@@ -8,13 +8,14 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/ziranviperis/ghostnet/internal/peer"
+	"github.com/ziranviperis/ghostnet/internal/transport"
 )
 
 // testModel 构造一个尺寸已设定、节点表已填好的界面，便于不依赖终端做渲染测试。
 func testModel(w, h int, peers ...peer.Peer) Model {
 	store := peer.NewStore()
 	for _, p := range peers {
-		store.Upsert(p)
+		observePeer(store, p)
 	}
 
 	m := New(Deps{
@@ -29,12 +30,22 @@ func testModel(w, h int, peers ...peer.Peer) Model {
 	return m
 }
 
+// observePeer 把 samplePeer 造出来的节点当作"刚被广播听到"灌进表里。
+func observePeer(store *peer.Store, p peer.Peer) {
+	for _, ep := range p.Endpoints {
+		store.Observe(peer.Observation{ID: p.ID, Name: p.Name, Addr: ep.Endpoint, At: ep.LastSeen})
+	}
+}
+
 func samplePeer(id, name string) peer.Peer {
 	return peer.Peer{
-		ID:       id,
-		Name:     name,
-		Addr:     "172.16.181.165:9101",
-		LastSeen: time.Now(),
+		ID:   id,
+		Name: name,
+		Endpoints: []peer.Endpoint{{
+			Endpoint: transport.Endpoint{Network: transport.NetworkTCP, Addr: "172.16.181.165:9101"},
+			Source:   peer.SourceAnnounce,
+			LastSeen: time.Now(),
+		}},
 	}
 }
 
@@ -163,9 +174,9 @@ func TestSelectionFollowsPeerID(t *testing.T) {
 	// 插入一个按名字排在 beta 之前的节点：beta 的下标会从 0 变 1。
 	next := peer.NewStore()
 	for _, n := range m.nodes {
-		next.Upsert(n.peer)
+		observePeer(next, n.peer)
 	}
-	next.Upsert(samplePeer(idA, "aaa"))
+	observePeer(next, samplePeer(idA, "aaa"))
 	m.deps.Store = next
 	m.refresh()
 
@@ -185,7 +196,7 @@ func TestOfflinePeerStaysVisible(t *testing.T) {
 	m := testModel(100, 30, samplePeer(idA, "alpha"), samplePeer(idB, "beta"))
 
 	next := peer.NewStore()
-	next.Upsert(samplePeer(idA, "alpha"))
+	observePeer(next, samplePeer(idA, "alpha"))
 	m.deps.Store = next
 	m.refresh()
 

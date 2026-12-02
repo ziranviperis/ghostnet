@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"time"
 
@@ -33,16 +34,23 @@ type sender struct {
 // 身份由握手证明，而不是由报文自称：to.ID 来自发现层那条自洽的 announce，
 // 握手会验证对端确实持有对应私钥；对不上就整条投递失败。
 func (s sender) Send(to peer.Peer, body string) error {
-	conn, err := transport.Dial(transport.Endpoint{Network: transport.NetworkTCP, Addr: to.Addr}, dialTimeout)
+	// 一个节点可能挂着多个地址，这里取当前优先级最高的那个。
+	// 逐个尝试 + 失败退避是下一步的事（见 docs/m2-design.md 2.4）。
+	ep, ok := to.Primary()
+	if !ok {
+		return errors.New("这个节点没有可用地址")
+	}
+
+	conn, err := transport.Dial(ep.Endpoint, dialTimeout)
 	if err != nil {
-		return fmt.Errorf("连不上 %s（%v）", to.Addr, err)
+		return fmt.Errorf("连不上 %s（%v）", ep, err)
 	}
 	defer conn.Close()
 
 	// to.ID 为空时表示接受对端身份（手动连接的情形）；非空则要求完全匹配。
 	sc, err := secure.Dial(conn, s.me, to.ID)
 	if err != nil {
-		return fmt.Errorf("与 %s 认证失败（%v）", to.Addr, err)
+		return fmt.Errorf("与 %s 认证失败（%v）", ep, err)
 	}
 	defer sc.Close()
 
