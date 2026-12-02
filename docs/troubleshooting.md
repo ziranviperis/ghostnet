@@ -30,32 +30,33 @@ tail -f ~/.config/ghostnet/ghostnet.log
 
 ---
 
-## 1. 是不是装了 VPN？
+## 1. 组播走的是哪张网卡？
 
-**这是最常见的原因。** VPN 网卡经常把组播流量全部劫持走，导致你的节点和对端根本不在同一条链路上。
+GHostNet 会枚举所有支持组播的 IPv4 网卡，在**每张网卡上分别入组并显式指定出口**（`IP_MULTICAST_IF`）。因此路由表里的默认出口不决定它走哪张网卡——先看日志，别猜。
+
+```bash
+ghostnet daemon --name alice --debug
+```
 
 ```powershell
-# Windows：查看组播路由与各接口 metric
-Get-NetRoute -AddressFamily IPv4 | Where-Object { $_.DestinationPrefix -eq '224.0.0.0/4' }
+# Windows：这张机器上程序在哪些网卡上工作
 Get-NetIPInterface -AddressFamily IPv4 | Sort-Object InterfaceMetric
 ```
 
-```bash
-# Linux
-ip route show 224.0.0.0/4
-ip link
-```
+看两个字段：
 
-如果某张 VPN 网卡的 `InterfaceMetric` 特别小（例如 `1`），所有组播都会从它出去，而你的对端在物理网卡那边 —— 双方永远碰不上。
+- `interfaces=N` —— 启动时选中了几张候选网卡；
+- `iface=xxx` —— 每条 `peer seen` 是从哪张网卡收到的。
 
-**解决**：退出 VPN，或调大它的接口 metric。
+如果 `iface=` 全是意料之外的网卡（VPN、VMware 虚拟网卡、WSL 的 vEthernet），说明枚举范围太宽。这不致命，但会让同一条宣告被处理多次，也容易把虚拟网段上的节点混进来。
 
-```powershell
-# Windows，需要管理员权限
-Set-NetIPInterface -InterfaceAlias "你的VPN网卡" -InterfaceMetric 999
-```
+> [!NOTE]
+> 早前这里写着"VPN 抢走 `224.0.0.0/4` 的路由会让组播彻底不通，程序无法自救"。
+> **2026-12 复测推翻了这个结论**：Radmin VPN 在线、接口 metric 为 `1`、`224.0.0.0/4` 有 13 条路由指向它，Windows 主机与 VMware 里的 Linux 节点仍然互发现成功（`iface=以太网`）。
+>
+> 原因是程序对每张候选网卡都显式调用了 `IP_MULTICAST_IF`，而 Windows 尊重这个设置。所以**不要一上来就退出 VPN 或改 metric**，先按第 0 节看 `iface=`。
 
-> 即使在程序里对每张网卡都调用了 `IP_MULTICAST_IF` 显式指定出口，Windows 也可能被路由表架空 —— 实测中出现过，程序无法自救。
+VPN 仍然可能造成问题的场景：VPN 客户端自己丢组播、对端其实挂在 VPN 的虚拟网段上而不是物理网段、或者 VPN 网卡也在入组并导致重复/回环。
 
 ---
 
