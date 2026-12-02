@@ -35,7 +35,7 @@ go install github.com/ziranviperis/ghostnet@latest
 ```bash
 git clone https://github.com/ziranviperis/ghostnet.git
 cd ghostnet
-go build -o ghostnet .
+go build -o ghost .
 ```
 
 需要 Go 1.27 或更新版本。
@@ -44,19 +44,26 @@ go build -o ghostnet .
 
 ## 快速开始
 
-在**两台**同一局域网内的机器上各运行一个实例：
+在**两台**同一局域网内的机器上各运行：
 
 ```bash
-# 机器 A
-ghostnet daemon --name alice
-
-# 机器 B
-ghostnet daemon --name bob
+ghost start
 ```
 
-几秒内两边就会显示对方。`Tab` 切到节点列表，`↑` `↓` 选中对方，`Enter` 开始聊天。
+第一次启动会做三件事，并且**都在进入界面之前打印在命令行上**：
 
-> 建议显式指定 `--name`：默认取主机名，两台同名主机会难以区分。
+```
+level=INFO msg="配置目录" path=~/.config/ghostnet
+level=INFO msg="身份已生成" id=83d573cc…
+level=INFO msg="配置不存在，将创建" path=~/.config/ghostnet/config.json
+请输入用户名（直接回车使用 "alice-pc"）:
+level=INFO msg="配置已保存" name=alice-pc port=9000
+level=INFO msg="准备启动" name=alice-pc port=9000
+```
+
+之后再启动就只剩「身份已加载」「准备启动」两行，不会再问名字。几秒内两台机器就会互相显示，`Tab` 切到节点列表，`↑` `↓` 选中对方，`Enter` 开始聊天。
+
+> 端口是固定值，不需要也不允许在命令行指定——正常使用中你不需要知道它的存在。要改就改 `config.json`。
 
 ---
 
@@ -65,20 +72,24 @@ ghostnet daemon --name bob
 ### 命令
 
 ```
-ghostnet daemon [flags]   运行发现层、TCP 服务与交互界面
-ghostnet listen           仅运行 TCP 服务端，把收到的消息写入日志
-ghostnet dial             向本机 9000 端口发送一条测试消息
+ghost start [flags]       正常启动：读配置、补齐首次运行所需的身份与名字，再进界面
+ghost listen              仅运行 TCP 服务端，把收到的消息写入日志（调试用）
+ghost dial                向本机 9000 端口发送一条测试消息（调试用）
+ghost daemon [flags]      低层启动入口，参数全部显式给出（调试与自动化用）
 ```
 
-### `daemon` 参数
+### 参数
+
+`start` 与 `daemon` 都接受：
 
 | 参数 | 默认值 | 说明 |
 |---|---|---|
-| `--name <name>` | 主机名 | 展示用名称 |
-| `--port <port>` | `9000` | 对端可访问的 TCP 端口，随宣告一起广播 |
 | `--headless` | `false` | 强制行式 REPL。stdin 不是终端时会自动降级 |
 | `--debug` | `false` | 输出 Debug 日志，包含每轮广播细节 |
 | `--no-history` | `false` | 不把聊天记录与手动节点写入磁盘（连目录都不会创建） |
+
+只有 `daemon` 才接受 `--name` 与 `--port`；`start` 从配置文件读它们，`--name` 在
+`start` 上的含义是「改名并写回配置」。
 
 ### 快捷键
 
@@ -148,6 +159,7 @@ TCP 服务是**双栈监听**的，同一个端口同时接受 IPv4 与 IPv6；�
 | 文件 | 说明 |
 |---|---|
 | `identity.key` | Ed25519 私钥（64 字节）。**删除即更换身份** |
+| `config.json` | 展示名与监听端口。首次启动时自动创建 |
 | `ghostnet.log` | 全屏界面运行时的日志 |
 | `history/<peerid>.jsonl` | 与某个对端的聊天记录，追加写；单文件超过 1 MiB 时只保留尾部 |
 | `peers.json` | 手动添加的节点与地址。广播里听来的地址是临时的，不落盘 |
@@ -162,7 +174,8 @@ TCP 服务是**双栈监听**的，同一个端口同时接受 IPv4 与 IPv6；�
 组播在真实网络中相当脆弱。发现不了节点时，**先开 `--debug` 看 `iface=` 字段**，再往下猜：
 
 ```bash
-ghostnet daemon --name alice --debug
+ghost start --debug          # 名字与端口从配置读
+ghost daemon --name alice --debug   # 想显式指定每一个参数时
 ```
 
 - **`--debug` 里一个 `peer seen` 都没有** —— 组播没通。常见原因是对端在另一个网段、Wi-Fi 接入点开了客户端隔离，或者虚拟机的网卡不是桥接。

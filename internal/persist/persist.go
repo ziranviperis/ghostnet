@@ -19,6 +19,7 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/ziranviperis/ghostnet/internal/atomicfile"
 	"github.com/ziranviperis/ghostnet/internal/peer"
 	"github.com/ziranviperis/ghostnet/internal/transport"
 )
@@ -171,7 +172,7 @@ func (d Dir) rotate(peerID, path string) error {
 	}
 	keepFrom += i + 1
 
-	if err := writeFileAtomic(path, data[keepFrom:]); err != nil {
+	if err := atomicfile.Write(path, data[keepFrom:], 0o600); err != nil {
 		return fmt.Errorf("重写历史文件: %w", err)
 	}
 	return nil
@@ -253,7 +254,7 @@ func (d Dir) SavePeers(peers []peer.Peer) error {
 	}
 	data = append(data, '\n')
 
-	if err := writeFileAtomic(filepath.Join(d.root, peersFileName), data); err != nil {
+	if err := atomicfile.Write(filepath.Join(d.root, peersFileName), data, 0o600); err != nil {
 		return fmt.Errorf("写入 peers.json: %w", err)
 	}
 	return nil
@@ -298,34 +299,4 @@ func (d Dir) LoadPeers() ([]peer.Peer, error) {
 		out = append(out, p)
 	}
 	return out, nil
-}
-
-// writeFileAtomic 先写同目录下的临时文件再 rename，保证要么是旧内容、要么是新内容。
-func writeFileAtomic(path string, data []byte) error {
-	dir := filepath.Dir(path)
-
-	tmp, err := os.CreateTemp(dir, ".tmp-*")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Chmod(tmpName, 0o600); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	if err := os.Rename(tmpName, path); err != nil {
-		_ = os.Remove(tmpName)
-		return err
-	}
-	return nil
 }

@@ -401,9 +401,36 @@ func defaultName(id *identity.Identity) string {
 	return identity.ShortID(id.ID())
 }
 
-// main 程序入口：初始化日志与身份，再按命令行参数分发到各子命令。
+// usage 打印子命令列表。
+func usage() {
+	fmt.Println("usage: ghost <start|listen|dial|daemon>")
+}
+
+// main 程序入口：初始化日志，再按命令行参数分发到各子命令。
+//
+// start 是正常用法，它自己负责身份与配置的引导；其余子命令是低层入口，先加载身份
+// 再按参数行事。
 func main() {
 	setupLogging()
+
+	if len(os.Args) < 2 {
+		usage()
+		return
+	}
+
+	if os.Args[1] == "start" {
+		err := runStart(os.Args[2:])
+		if errors.Is(err, flag.ErrHelp) {
+			// -h / --help 是用户的正常请求，flag 包用它来中断解析。
+			return
+		}
+		if err != nil {
+			slog.Error("start failed", "err", err)
+			os.Exit(1)
+		}
+		slog.Info("stopped")
+		return
+	}
 
 	id, err := identity.LoadOrCreate()
 	if err != nil {
@@ -411,11 +438,6 @@ func main() {
 		os.Exit(1)
 	}
 	slog.Info("identity loaded", "id", id.ID())
-
-	if len(os.Args) < 2 {
-		fmt.Println("usage: ghostnet <listen|dial|daemon>")
-		return
-	}
 
 	switch os.Args[1] {
 	case "listen":
@@ -444,6 +466,6 @@ func main() {
 		}
 		slog.Info("daemon stopped")
 	default:
-		fmt.Println("usage: ghostnet <listen|dial|daemon>")
+		usage()
 	}
 }

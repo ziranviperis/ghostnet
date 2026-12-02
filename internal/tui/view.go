@@ -2,7 +2,6 @@ package tui
 
 import (
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -146,7 +145,8 @@ func (m Model) chatPaneWidth() int {
 func (m Model) renderHeader() string {
 	left := " ◆ GHOSTNET "
 	pill := " CONNECTED "
-	right := m.deps.SelfName + " · :" + strconv.Itoa(int(m.deps.Port)) + " "
+	// 只显示名字。端口是实现细节，正常使用不需要看到它——需要的时候去看日志。
+	right := m.deps.SelfName + " "
 
 	gap := m.width - lipgloss.Width(left) - lipgloss.Width(pill) - lipgloss.Width(right)
 	if gap < 1 {

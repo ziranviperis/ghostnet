@@ -19,7 +19,8 @@ import (
 )
 
 const (
-	keyFileName = "identity.key"
+	// KeyFileName 是身份密钥文件的文件名，位于配置目录下。
+	KeyFileName = "identity.key"
 	dirName     = "ghostnet"
 )
 
@@ -101,7 +102,7 @@ func loadOrCreate(dir string) (*Identity, error) {
 		return nil, fmt.Errorf("mkdir %s: %w", dir, err)
 	}
 
-	keyPath := filepath.Join(dir, keyFileName)
+	keyPath := filepath.Join(dir, KeyFileName)
 
 	data, err := os.ReadFile(keyPath)
 	if err == nil {

@@ -41,7 +41,7 @@ func TestDifferentDirsGiveDifferentIDs(t *testing.T) {
 // TestCorruptKeyFile 验证密钥文件长度非法时加载会返回错误。
 func TestCorruptKeyFile(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, keyFileName), []byte("too short"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, KeyFileName), []byte("too short"), 0o600); err != nil {
 		t.Fatalf("setup: %v", err)
 	}
 	if _, err := loadOrCreate(dir); err == nil {
