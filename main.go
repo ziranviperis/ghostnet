@@ -93,6 +93,12 @@ type daemonConfig struct {
 
 	// debug 把日志级别切到 Debug。
 	debug bool
+
+	// noHistory 关闭聊天记录与手动节点表的落盘。
+	//
+	// 默认开启：绝大多数人期望重启之后记录还在。关闭时连目录都不会被创建，
+	// 因此不会留下任何痕迹。
+	noHistory bool
 }
 
 // runDaemon 启动发现层、TCP 监听与命令行交互，阻塞直到 ctx 被取消或任一层出错。
@@ -115,6 +121,10 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 	store := peer.NewStore()
 	ann := discovery.NewAnnounce(cfg.id, cfg.name, cfg.port)
 
+	// 落盘：启用时打开存储并恢复手动节点，关闭时连目录都不碰。
+	// 任何一步失败都只降级成"这次不记录"，不阻止 daemon 启动。
+	hist := openHistory(cfg.noHistory, store)
+
 	// 决定交互方式。stdin 不是终端时（管道喂命令、重定向输出、跑在服务里）
 	// 全屏界面无法工作，必须降级到行式 REPL。
 	headless := cfg.headless || !stdinIsTTY()
@@ -134,21 +144,74 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 		slog.Warn("cannot enumerate IPv6 addresses for local profile", "err", err)
 	}
 	local := localProfile(cfg.name, cfg.port, ifaces, v6)
-	sendFn := newSender(cfg.id, local).Send
-	connectFn := connector{me: cfg.id, store: store, local: local}.Connect
+
+	// 出站消息在成功之后记一笔。包在 sender 外面而不是散在各前端，两个前端就都
+	// 覆盖到了。
+	baseSend := newSender(cfg.id, local).Send
+	sendFn := baseSend
+	if hist != nil {
+		sendFn = func(to peer.Peer, body string) (peer.Reach, error) {
+			reach, err := baseSend(to, body)
+			if err == nil {
+				hist.appendOutbound(to.ID, body)
+			}
+			return reach, err
+		}
+	}
+
+	// 手动连接成功后立刻把节点表落盘，否则要等到进程退出才生效。
+	baseConnect := connector{me: cfg.id, store: store, local: local}.Connect
+	connectFn := baseConnect
+	if hist != nil {
+		connectFn = func(addr string) (peer.Peer, error) {
+			p, err := baseConnect(addr)
+			if err == nil {
+				hist.savePeers(store)
+			}
+			return p, err
+		}
+	}
+
+	// 入站消息的唯一入口：先记历史，再交给前端。两个前端都挂在它后面，
+	// 新增前端时不会漏记。
+	inbox := make(chan tui.IncomingMsg, inboxSize)
+	var deliver msgHandler
+	if headless {
+		r := &repl{store: store, me: cfg.id, quit: cancel, sendFn: sendFn, connect: connectFn}
+		deliver = r.onMessage
+		go r.watchPeers(ctx)
+		go r.run()
+	} else {
+		deliver = func(r peer.Reach, m protocol.Message) {
+			select {
+			case inbox <- tui.IncomingMsg{FromID: m.From, Body: m.Body, Reach: r}:
+			default:
+				// 界面处理不过来时丢消息，而不是反压网络层——让 UI 拖住网络层，
+				// 会把整条连接甚至整轮发现的处理一起卡死。
+			}
+		}
+	}
 
 	var srv *server
 	var uiDone <-chan struct{}
 	if headless {
-		r := &repl{store: store, me: cfg.id, quit: cancel, sendFn: sendFn, connect: connectFn}
-		srv = newServer(ln, cfg.id, local, r.onMessage)
-		go r.watchPeers(ctx)
-		go r.run()
+		srv = newServer(ln, cfg.id, local, nil)
 		// 行式界面没有接管终端，也就没有需要收尾的终端状态，
 		// uiDone 保持 nil，收尾时跳过等待。
 	} else {
 		srv = newServer(ln, cfg.id, local, nil)
-		uiDone = startTUI(ctx, cancel, cfg, store, srv, uiDeps{send: sendFn, connect: connectFn})
+		uiDone = startTUI(ctx, cancel, cfg, store, srv, inbox, uiDeps{
+			send:    sendFn,
+			connect: connectFn,
+			history: historyLoader(hist),
+		})
+	}
+
+	srv.onMsg = func(r peer.Reach, m protocol.Message) {
+		if hist != nil {
+			hist.appendInbound(m.From, m.Body)
+		}
+		deliver(r, m)
 	}
 
 	slog.Info("daemon starting",
@@ -193,6 +256,12 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 		runErr = fmt.Errorf("beacon: %w", err)
 	}
 
+	// 退出前把手动添加的节点落盘。放在界面收尾之前：界面退出意味着用户已经
+	// 结束这次会话，此刻的节点表就是他要保留下来的那份。
+	if hist != nil {
+		hist.savePeers(store)
+	}
+
 	// 等全屏界面把终端还回来再返回。它退出时要离开备用屏、并把 termios 从
 	// raw 模式恢复；main 一返回进程就消失，来不及的部分会把终端留在 raw 模式
 	// （回车不出新行、输入不回显）。
@@ -218,30 +287,24 @@ const inboxSize = 64
 
 // uiDeps 是网络层交给界面的一组依赖。
 //
-// 打包传递是因为它们会一起增长：发送、手动连接，将来还会有档案与已验证状态。
+// 打包传递是因为它们会一起增长：发送、手动连接、读历史，将来还会有档案与已验证状态。
 type uiDeps struct {
 	send    func(peer.Peer, string) (peer.Reach, error)
 	connect func(string) (peer.Peer, error)
+	history func(string) []tui.HistoryEntry // nil 表示不读历史
 }
 
 // startTUI 启动全屏界面。它在后台运行，界面退出即视为请求整体停止。
 //
-// ui 是网络层注入给界面的依赖：界面因此既不拨号、也不握过手，更不需要知道自己接的
-// 是不是 TCP。返回的通道在界面完全退出、终端状态恢复之后关闭；调用方必须等到它关闭
-// 才能返回，进程一旦结束，界面没做完的终端恢复就再也没有机会执行了。
-func startTUI(ctx context.Context, cancel context.CancelFunc, cfg daemonConfig, store *peer.Store, srv *server, ui uiDeps) <-chan struct{} {
+// inbox 由调用方建好并负责往里投递——入站消息的落盘与分发都在 runDaemon 一处完成，
+// 界面只是消费者。ui 是网络层注入的依赖：界面因此既不拨号、也不握过手，更不需要
+// 知道自己接的是不是 TCP。
+//
+// 返回的通道在界面完全退出、终端状态恢复之后关闭；调用方必须等到它关闭才能返回，
+// 进程一旦结束，界面没做完的终端恢复就再也没有机会执行了。
+func startTUI(ctx context.Context, cancel context.CancelFunc, cfg daemonConfig, store *peer.Store, srv *server, inbox <-chan tui.IncomingMsg, ui uiDeps) <-chan struct{} {
 	// 全屏界面独占终端，日志必须先离开 stderr：一行日志就足以让输入行错位。
 	restore := redirectLogsToConfigFile()
-
-	inbox := make(chan tui.IncomingMsg, inboxSize)
-	srv.onMsg = func(r peer.Reach, m protocol.Message) {
-		select {
-		case inbox <- tui.IncomingMsg{FromID: m.From, Body: m.Body, Reach: r}:
-		default:
-			// 界面处理不过来时丢消息，而不是反压网络层——让 UI 拖住网络层，
-			// 会把整条连接甚至整轮发现的处理一起卡死。
-		}
-	}
 
 	model := tui.New(tui.Deps{
 		SelfID:        cfg.id.ID(),
@@ -253,6 +316,7 @@ func startTUI(ctx context.Context, cancel context.CancelFunc, cfg daemonConfig, 
 		OnlineTimeout: beacon.DefaultTimeout,
 		Send:          ui.send,
 		Connect:       ui.connect,
+		History:       ui.history,
 	})
 	prog := tea.NewProgram(model, tea.WithAltScreen())
 
@@ -307,6 +371,7 @@ func parseDaemon(args []string, id *identity.Identity) (daemonConfig, error) {
 	port := fs.Int("port", defaultPort, "对端可访问的 TCP 端口，随 announce 一起广播")
 	headless := fs.Bool("headless", false, "强制使用行式 REPL（stdin 非终端时会自动降级）")
 	debug := fs.Bool("debug", false, "输出 Debug 级日志，包含每轮广播的噪音")
+	noHistory := fs.Bool("no-history", false, "不把聊天记录与手动节点写入磁盘")
 
 	if err := fs.Parse(args); err != nil {
 		return daemonConfig{}, err
@@ -319,11 +384,12 @@ func parseDaemon(args []string, id *identity.Identity) (daemonConfig, error) {
 	}
 
 	return daemonConfig{
-		id:       id,
-		name:     *name,
-		port:     uint16(*port),
-		headless: *headless,
-		debug:    *debug,
+		id:        id,
+		name:      *name,
+		port:      uint16(*port),
+		headless:  *headless,
+		debug:     *debug,
+		noHistory: *noHistory,
 	}, nil
 }
 

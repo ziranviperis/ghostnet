@@ -29,6 +29,16 @@ type IncomingMsg struct {
 	Reach  peer.Reach
 }
 
+// HistoryEntry 是一条从磁盘读回的旧消息。
+//
+// 它不带地址：落盘的字段只有时间、方向、正文——一条几周前的消息当时走了哪个地址，
+// 记下来也没有意义，反而会让人以为那是当前状态。
+type HistoryEntry struct {
+	At   time.Time
+	Self bool
+	Body string
+}
+
 // sentMsg 是一次发送的结果，由 tea.Cmd 在后台完成后回投。
 type sentMsg struct {
 	toID  string
@@ -107,6 +117,10 @@ type Deps struct {
 	// 调用发生在 tea.Cmd 的 goroutine 里，因此允许阻塞。
 	Send func(to peer.Peer, body string) (peer.Reach, error)
 
+	// History 返回某个对端的旧消息，界面启动后据此把会话补回来。
+	// nil 表示不读历史（--no-history），此时界面行为与不落盘时完全一致。
+	History func(peerID string) []HistoryEntry
+
 	// Connect 做一次手动连接：拨地址、握手、把对端登记进节点表，返回登记后的节点。
 	// 同样在 tea.Cmd 里执行，界面不会被一次连接超时卡住。
 	Connect func(addr string) (peer.Peer, error)
@@ -131,6 +145,10 @@ type Model struct {
 
 	chat   map[string][]chatEntry
 	unread map[string]int
+
+	// loaded 记录哪些对端的磁盘历史已经灌过了。refresh 每秒跑一次，没有这个
+	// 标记就会每秒都去读一遍盘。
+	loaded map[string]bool
 
 	// chatTop 是会话区顶端锚定的条目下标，-1 表示贴在最新消息上。
 	// 用"锚定下标"而不是"从底部偏移 N 行"：新消息到达时下标不变，正在翻
@@ -181,6 +199,7 @@ func New(d Deps) Model {
 		known:   make(map[string]peer.Peer),
 		chat:    make(map[string][]chatEntry),
 		unread:  make(map[string]int),
+		loaded:  make(map[string]bool),
 		chatTop: -1,
 		focus:   focusInput,
 		// 初始不写状态文字：左栏的"正在发现…"和会话区空态已经把这件事说清楚了。
@@ -455,6 +474,44 @@ func (m *Model) selectByID(id string) {
 	}
 }
 
+// seedHistory 把磁盘上的旧消息补进会话，每个对端只做一次。
+//
+// 只在该对端还没有任何会话记录时补：本轮已经收到的实时消息优先级更高，把旧记录插
+// 到前面会让顺序看起来错乱。
+func (m *Model) seedHistory(peers []peer.Peer) {
+	if m.deps.History == nil {
+		return
+	}
+
+	for _, p := range peers {
+		if m.loaded[p.ID] {
+			continue
+		}
+		m.loaded[p.ID] = true
+
+		if len(m.chat[p.ID]) > 0 {
+			continue
+		}
+		entries := m.deps.History(p.ID)
+		if len(entries) == 0 {
+			continue
+		}
+
+		out := make([]chatEntry, 0, len(entries))
+		for _, e := range entries {
+			entry := chatEntry{at: e.At, self: e.Self, body: e.Body}
+			if !e.Self {
+				entry.fromID = p.ID
+			}
+			out = append(out, entry)
+		}
+		if len(out) > maxChatEntries {
+			out = out[len(out)-maxChatEntries:]
+		}
+		m.chat[p.ID] = out
+	}
+}
+
 // setStatus 更新状态栏文字与颜色。
 func (m *Model) setStatus(text string, kind statusKind) {
 	m.status = text
@@ -484,6 +541,9 @@ func (m *Model) refresh() {
 			onlineIDs[p.ID] = struct{}{}
 		}
 	}
+
+	// 先把磁盘上的旧消息补进来，再决定列表长什么样。
+	m.seedHistory(snapshot)
 
 	var offline []peer.Peer
 	for id, p := range m.known {
