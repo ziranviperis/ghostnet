@@ -1,50 +1,48 @@
-// Package protocol 定义节点之间在 TCP 上交换的报文格式。
+// Package protocol 定义节点之间交换的消息词汇。
 //
-// 一条消息编码为"一行 JSON 加一个换行"，接收方以换行符切分。这不是多余的包装：
-// TCP 是字节流，读一次不等于一条消息，两条相邻消息会被合并、一条长消息会被切断，
-// 所以必须有一个显式的边界标记。选换行而不是长度前缀，是因为 JSON 编码后不含裸
-// 换行，且报文对人和 nc 之类的工具都可读。
+// 一条消息由类型与正文组成。类型以一个字节出现在加密帧的帧头里，并作为 AEAD 的
+// 附加认证数据参与计算，因此帧类型无法被搬移或改写。
 //
-// 以换行结尾是硬性约束：没有结尾换行的数据视为不完整并丢弃，而不是尝试解析。
+// 身份不在消息里。有了会话认证之后，发送者由会话决定，正文里再带一个"我是谁"
+// 的字段只会多出一个可以伪造的地方——Message.From 因此改为由接收方在认证之后
+// 填入，永远不来自线路。
 package protocol
 
-import (
-	"bufio"
-	"encoding/json"
-	"io"
+import "strconv"
+
+// Type 是消息的逻辑类型。
+//
+// 取值直接作为线上帧头的类型字节，所以**已经用掉的数字永远不能重新分配**：旧版本
+// 节点会按旧含义解释它们。新增类型只能往后取号。
+type Type uint8
+
+const (
+	// TypeChat 是聊天正文。
+	TypeChat Type = 1
+
+	// TypeGreeting 是 listen / dial 子命令用来探活的消息。
+	TypeGreeting Type = 2
 )
 
-// Message 是节点间传输的单条消息，按换行分隔的 JSON 编码。
+// String 返回类型的可读名字，用于日志与界面。未登记的类型也会被如实打印，
+// 而不是悄悄显示成空字符串。
+func (t Type) String() string {
+	switch t {
+	case TypeChat:
+		return "chat"
+	case TypeGreeting:
+		return "greeting"
+	default:
+		return "type(" + strconv.Itoa(int(t)) + ")"
+	}
+}
+
+// Message 是一条消息。
+//
+// From 是接收方在认证完成后填入的对端 PeerID，不是线路上的字段：加密之后身份由
+// 握手证明，代码里不再有任何可以自称的地方。
 type Message struct {
-	Type string `json:"type"`
-	From string `json:"from"`
-	Body string `json:"body"`
-}
-
-// WriteMessage 将 msg 序列化为 JSON 并追加换行后写入 w。
-//
-// 序列化或写入失败时返回对应的错误。
-func WriteMessage(w io.Writer, msg Message) error {
-	data, err := json.Marshal(msg)
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	_, err = w.Write(data)
-	return err
-}
-
-// ReadMessage 从 r 读取一条以换行结尾的消息并解析。
-//
-// 缺少结尾换行的消息被视为不完整，此时返回错误而不做解析。
-func ReadMessage(r *bufio.Reader) (Message, error) {
-	line, err := r.ReadString('\n')
-	if err != nil {
-		return Message{}, err
-	}
-	var m Message
-	if jerr := json.Unmarshal([]byte(line), &m); jerr != nil {
-		return Message{}, jerr
-	}
-	return m, nil
+	Type Type
+	From string
+	Body string
 }

@@ -4,20 +4,27 @@ import (
 	"net"
 	"testing"
 	"time"
+
+	"github.com/ziranviperis/ghostnet/internal/secure"
 )
 
-// TestIdleConnectionIsClosed 验证一条从不发数据的连接会被 idle 超时踢掉。
+// TestIdleConnectionIsClosed 验证一条认证之后不再发数据的连接会被 idle 超时踢掉。
 //
 // 这是唯一能在合理时间内验证超时行为的办法：把 idleTimeout 调到毫秒级，
 // 否则测试要等整整 defaultIdleTimeout。
+//
+// 必须先完成握手：idle 计时发生在握手之后的读循环里，没握手时这条连接连的是
+// 握手阶段，测出来的会是握手超时，而不是 idle 超时。
 func TestIdleConnectionIsClosed(t *testing.T) {
+	serverID, clientID := testIdentity(t), testIdentity(t)
+
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
 
 	const idle = 150 * time.Millisecond
-	srv := newServer(ln, nil)
+	srv := newServer(ln, serverID, nil)
 	srv.idleTimeout = idle
 
 	go srv.serve()
@@ -29,13 +36,18 @@ func TestIdleConnectionIsClosed(t *testing.T) {
 	}
 	defer conn.Close()
 
-	// 什么都不发，服务端应当在 idle 之后主动断开。
+	sc, err := secure.Dial(conn, clientID, serverID.ID())
+	if err != nil {
+		t.Fatalf("握手: %v", err)
+	}
+
+	// 握手完成后什么都不发，服务端应当在 idle 之后主动断开。
 	if err := conn.SetReadDeadline(time.Now().Add(5 * time.Second)); err != nil {
 		t.Fatalf("set deadline: %v", err)
 	}
 
 	start := time.Now()
-	if _, err := conn.Read(make([]byte, 1)); err == nil {
+	if _, _, err := sc.ReadMessage(); err == nil {
 		t.Fatal("连接本应被服务端关闭，却读到了数据")
 	}
 	elapsed := time.Since(start)

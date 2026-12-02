@@ -20,6 +20,7 @@ import (
 	"github.com/ziranviperis/ghostnet/internal/identity"
 	"github.com/ziranviperis/ghostnet/internal/peer"
 	"github.com/ziranviperis/ghostnet/internal/protocol"
+	"github.com/ziranviperis/ghostnet/internal/secure"
 	"github.com/ziranviperis/ghostnet/internal/tui"
 )
 
@@ -28,17 +29,17 @@ const defaultAddr = "127.0.0.1:9000"
 // defaultPort 是 daemon 默认广播并监听的端口，必须与 defaultAddr 里的端口一致。
 const defaultPort = 9000
 
-// ListenOn 在 addr 上监听 TCP，并发处理每条连接，直到 listener 被关闭。
-//
-// 它是 listen 子命令的实现，也是"只用 TCP、不跑发现层"时的最小服务端。
-func ListenOn(addr string) error {
+// ListenOn 在 addr 上监听 TCP，对每条连接先完成握手再接收消息，直到 listener
+// 被关闭。它是 listen 子命令的实现，也是"只用 TCP、不跑发现层"时的最小服务端。
+func ListenOn(id *identity.Identity, addr string) error {
 	ln, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen %s: %w", addr, err)
 	}
 
-	srv := newServer(ln, func(_ net.Addr, m protocol.Message) {
-		slog.Info("received message", "type", m.Type, "peer", m.From, "body", m.Body)
+	srv := newServer(ln, id, func(_ net.Addr, m protocol.Message) {
+		// 正文不进日志：加密只保护线路，日志里躺着明文等于白干。
+		slog.Info("received message", "type", m.Type, "peer", m.From, "bytes", len(m.Body))
 	})
 	defer srv.shutdown()
 
@@ -46,26 +47,36 @@ func ListenOn(addr string) error {
 }
 
 // Listen 在默认地址上监听 TCP，失败只记日志。
-func Listen() {
-	if err := ListenOn(defaultAddr); err != nil {
+func Listen(id *identity.Identity) {
+	if err := ListenOn(id, defaultAddr); err != nil {
 		slog.Error("listen failed", "err", err)
 	}
 }
 
-// Dial 连接默认地址，发送一条 greeting 消息后断开。用于手工敲一下对端是否可达。
-func Dial() {
-	addr := defaultAddr
-
-	conn, err := net.Dial("tcp", addr)
+// Dial 连接默认地址，完成握手后发一条 greeting。
+//
+// 它是一条双向探针：既确认对端可达，也确认对方确实是它自称的那个身份——握手失败
+// 会明确报出来，而不是像过去那样只要端口开着就算成功。
+func Dial(id *identity.Identity) {
+	conn, err := net.Dial("tcp", defaultAddr)
 	if err != nil {
-		slog.Error("dial failed", "addr", addr, "err", err)
+		slog.Error("dial failed", "addr", defaultAddr, "err", err)
 		return
 	}
 	defer conn.Close()
 
-	if err := protocol.WriteMessage(conn, protocol.Message{Type: "greeting", From: "client", Body: "Hello, server!"}); err != nil {
-		slog.Error("write failed", "addr", addr, "err", err)
+	// 期望身份留空：这里只是探活，接受对端是谁并把它打印出来。
+	sc, err := secure.Dial(conn, id, "")
+	if err != nil {
+		slog.Error("handshake failed", "addr", defaultAddr, "err", err)
 		return
+	}
+	defer sc.Close()
+
+	slog.Info("peer authenticated", "addr", defaultAddr, "peer", sc.PeerID())
+
+	if err := sc.WriteMessage(uint8(protocol.TypeGreeting), []byte("Hello, server!")); err != nil {
+		slog.Error("write failed", "addr", defaultAddr, "err", err)
 	}
 }
 
@@ -115,13 +126,13 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 	var uiDone <-chan struct{}
 	if headless {
 		r := &repl{store: store, me: cfg.id, quit: cancel, sendFn: sendFn}
-		srv = newServer(ln, r.onMessage)
+		srv = newServer(ln, cfg.id, r.onMessage)
 		go r.watchPeers(ctx)
 		go r.run()
 		// 行式界面没有接管终端，也就没有需要收尾的终端状态，
 		// uiDone 保持 nil，收尾时跳过等待。
 	} else {
-		srv = newServer(ln, nil)
+		srv = newServer(ln, cfg.id, nil)
 		uiDone = startTUI(ctx, cancel, cfg, store, srv, sendFn)
 	}
 
@@ -317,9 +328,9 @@ func main() {
 
 	switch os.Args[1] {
 	case "listen":
-		Listen()
+		Listen(id)
 	case "dial":
-		Dial()
+		Dial(id)
 	case "daemon":
 		cfg, err := parseDaemon(os.Args[2:], id)
 		if err != nil {

@@ -64,7 +64,7 @@ func (r *repl) printLine(a ...any) {
 // onMessage 打印一条入站消息。作为 server 的回调，在连接 goroutine 里被调用。
 func (r *repl) onMessage(from net.Addr, m protocol.Message) {
 	name := r.displayName(m.From)
-	if m.Type == "chat" {
+	if m.Type == protocol.TypeChat {
 		r.printLine(fmt.Sprintf("%s: %s", name, m.Body))
 		return
 	}

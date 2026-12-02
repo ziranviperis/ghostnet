@@ -20,7 +20,11 @@ const (
 	Port = 9999
 
 	// Version 是本实现的 Announce 协议版本。
-	Version = 1
+	//
+	// 2 起对端在 TCP 上要求先完成挑战应答握手，明文 JSON 不再被接受。升版本是为了
+	// 让旧节点在发现阶段就被 Validate 挡掉——否则会出现"能互相发现、却永远握不上
+	// 手"的状态，症状是节点列表里有对方但消息一直发不出去。
+	Version = 2
 
 	// MaxAnnounceSize 是一条 announce 数据报允许的最大字节数，取 1024。
 	//

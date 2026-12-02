@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"crypto/ed25519"
 	"net"
 	"strings"
@@ -11,16 +10,32 @@ import (
 	"github.com/ziranviperis/ghostnet/internal/identity"
 	"github.com/ziranviperis/ghostnet/internal/peer"
 	"github.com/ziranviperis/ghostnet/internal/protocol"
+	"github.com/ziranviperis/ghostnet/internal/secure"
 )
 
-// TestSenderWritesChatFrame 验证注入给前端的发送函数写出的确实是那条 chat 帧：
-// 类型、发送者身份与正文都与收敛前两份实现的行为一致。
-func TestSenderWritesChatFrame(t *testing.T) {
+// testIdentity 生成一个随机身份。
+func testIdentity(t *testing.T) *identity.Identity {
+	t.Helper()
 	_, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
-		t.Fatalf("generate key: %v", err)
+		t.Fatalf("生成密钥: %v", err)
 	}
-	me := &identity.Identity{Priv: priv}
+	return &identity.Identity{Priv: priv}
+}
+
+// received 是假服务端收到的一条消息。
+type received struct {
+	typ  uint8
+	from string
+	body string
+}
+
+// TestSenderWritesChatFrame 验证投递函数确实先握手、再把一条 chat 帧送到对端。
+//
+// 断言的四是握手证实的身份而不是自称：对端能看到 From，而报文本里根本没有这个
+// 字段，它是服务端从会话里取的。
+func TestSenderWritesChatFrame(t *testing.T) {
+	serverID, clientID := testIdentity(t), testIdentity(t)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -28,7 +43,7 @@ func TestSenderWritesChatFrame(t *testing.T) {
 	}
 	defer ln.Close()
 
-	got := make(chan protocol.Message, 1)
+	got := make(chan received, 1)
 	go func() {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -36,42 +51,77 @@ func TestSenderWritesChatFrame(t *testing.T) {
 		}
 		defer conn.Close()
 
-		m, err := protocol.ReadMessage(bufio.NewReader(conn))
+		sc, err := secure.Accept(conn, serverID)
 		if err != nil {
+			t.Logf("服务端握手失败: %v", err)
 			return
 		}
-		got <- m
+		typ, body, err := sc.ReadMessage()
+		if err != nil {
+			t.Logf("服务端读取消息失败: %v", err)
+			return
+		}
+		got <- received{typ: typ, from: sc.PeerID(), body: string(body)}
 	}()
 
-	to := peer.Peer{ID: "peer", Name: "alpha", Addr: ln.Addr().String()}
-	if err := (sender{me: me}).Send(to, "hello 世界"); err != nil {
+	to := peer.Peer{ID: serverID.ID(), Name: "alpha", Addr: ln.Addr().String()}
+	if err := (sender{me: clientID}).Send(to, "hello 世界"); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 
 	select {
-	case m := <-got:
-		if m.Type != "chat" {
-			t.Errorf("Type = %q，期望 chat", m.Type)
+	case r := <-got:
+		if r.typ != uint8(protocol.TypeChat) {
+			t.Errorf("帧类型 = %d，期望 chat(%d)", r.typ, uint8(protocol.TypeChat))
 		}
-		if m.From != me.ID() {
-			t.Errorf("From = %q，期望自己的 ID %q", m.From, me.ID())
+		if r.body != "hello 世界" {
+			t.Errorf("正文 = %q", r.body)
 		}
-		if m.Body != "hello 世界" {
-			t.Errorf("Body = %q", m.Body)
+		if r.from != clientID.ID() {
+			t.Errorf("服务端看到发送者是 %q，期望握手证实的 %q", r.from, clientID.ID())
 		}
-	case <-time.After(3 * time.Second):
+	case <-time.After(5 * time.Second):
 		t.Fatal("对端没有收到消息")
+	}
+}
+
+// TestSenderRejectsWrongPeerIdentity 验证投递会核对对端身份。
+//
+// 发现层的 announce 只是一条线索：如果那个地址上实际是另一个人（或者有人想
+// 冒充），握手仍会成功，但身份对不上，投递必须失败。这条测试钉住的正是这一点。
+func TestSenderRejectsWrongPeerIdentity(t *testing.T) {
+	expectedID, actualID, clientID := testIdentity(t), testIdentity(t), testIdentity(t)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		// 握手会成功，但对面不是调用方期望的那个人。
+		_, _ = secure.Accept(conn, actualID)
+	}()
+
+	to := peer.Peer{ID: expectedID.ID(), Name: "alpha", Addr: ln.Addr().String()}
+	err = (sender{me: clientID}).Send(to, "hi")
+	if err == nil {
+		t.Fatal("对端身份不符时投递应当失败")
+	}
+	if !strings.Contains(err.Error(), "认证失败") {
+		t.Errorf("错误应当说明是认证失败，实际：%v", err)
 	}
 }
 
 // TestSenderReportsUnreachable 验证连不上时的错误带上目标地址：REPL 依赖这一点
 // 打出「发送失败：连不上 <addr>」，把错误原样透传会丢掉地址。
 func TestSenderReportsUnreachable(t *testing.T) {
-	_, priv, err := ed25519.GenerateKey(nil)
-	if err != nil {
-		t.Fatalf("generate key: %v", err)
-	}
-	me := &identity.Identity{Priv: priv}
+	me := testIdentity(t)
 
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

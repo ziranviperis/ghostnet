@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"errors"
 	"fmt"
 	"io"
@@ -10,13 +9,18 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ziranviperis/ghostnet/internal/identity"
 	"github.com/ziranviperis/ghostnet/internal/protocol"
+	"github.com/ziranviperis/ghostnet/internal/secure"
 )
 
-// msgHandler 在收到一条入站消息时被调用。参数是消息来源与已解码的消息。
+// msgHandler 在收到一条入站消息时被调用。
+//
+// m.From 由本文件在认证之后填入会话证实的 PeerID，不是线路上送来的值——这是
+// 加密之后"再没有可以伪造的字段"的落点。
 type msgHandler func(from net.Addr, m protocol.Message)
 
-// defaultIdleTimeout 是一条入站连接允许的最长静默时间。
+// defaultIdleTimeout 是一条已认证连接允许的最长静默时间。
 //
 // 本协议里一条消息就是一次投递，任何超过这个时间还没发出完整消息的连接，要么
 // 对端卡死，要么是有人在占着连接不放。没有这个上限，几百条空连接就能让服务端
@@ -29,6 +33,7 @@ const defaultIdleTimeout = 60 * time.Second
 // 而且一个阻塞不发的对端会把整台机器拖死。
 type server struct {
 	ln          net.Listener
+	me          *identity.Identity
 	onMsg       msgHandler
 	idleTimeout time.Duration
 	serveDone   chan struct{}
@@ -38,10 +43,11 @@ type server struct {
 	wg    sync.WaitGroup
 }
 
-// newServer 用已建好的 listener 构造 server。onMsg 可以为 nil。
-func newServer(ln net.Listener, onMsg msgHandler) *server {
+// newServer 用已建好的 listener 与本地身份构造 server。onMsg 可以为 nil。
+func newServer(ln net.Listener, me *identity.Identity, onMsg msgHandler) *server {
 	return &server{
 		ln:          ln,
+		me:          me,
 		onMsg:       onMsg,
 		idleTimeout: defaultIdleTimeout,
 		serveDone:   make(chan struct{}),
@@ -78,7 +84,7 @@ func (s *server) serve() error {
 	}
 }
 
-// handle 在一条连接上循环读取消息，直到对端断开或连接被关闭。
+// handle 先完成握手，再在认证后的会话上循环读取消息。
 //
 // 连接由本函数负责关闭，并在关闭后从登记表中注销；shutdown 靠这张表把阻塞在
 // 读上的连接踢醒。
@@ -90,33 +96,50 @@ func (s *server) handle(conn net.Conn) {
 		s.mu.Unlock()
 	}()
 
-	slog.Info("peer connected", "addr", conn.RemoteAddr())
+	// 握手自己带时限（secure.HandshakeTimeout），失败在这里是常态：端口扫描、
+	// 旧版本节点、组播里的误连都会走到这一步。所以只记 Debug，不刷 Info。
+	sc, err := secure.Accept(conn, s.me)
+	if err != nil {
+		slog.Debug("handshake failed", "addr", conn.RemoteAddr(), "err", err)
+		return
+	}
+	slog.Info("peer authenticated", "addr", conn.RemoteAddr(), "peer", sc.PeerID())
 
-	reader := bufio.NewReader(conn)
 	for {
 		// 每次读之前重置超时。限制的是"静默"而不是"连接总时长"：
 		// 一个持续发消息的长连接不会被误杀，而一条挂着不说话的连接会被踢掉。
+		//
+		// 必须设在握手之后：握手成功时会清掉自己设的 deadline。
 		if err := conn.SetReadDeadline(time.Now().Add(s.idleTimeout)); err != nil {
 			slog.Warn("set read deadline failed", "addr", conn.RemoteAddr(), "err", err)
 			return
 		}
 
-		m, err := protocol.ReadMessage(reader)
+		typ, body, err := sc.ReadMessage()
 		if err != nil {
 			switch {
 			case errors.Is(err, io.EOF):
-				slog.Info("peer disconnected", "addr", conn.RemoteAddr())
+				slog.Info("peer disconnected", "addr", conn.RemoteAddr(), "peer", sc.PeerID())
 			case errors.Is(err, net.ErrClosed):
 				// shutdown 主动关掉的连接，不是故障。
 			case isTimeout(err):
-				slog.Info("peer idle timeout", "addr", conn.RemoteAddr(), "idle", s.idleTimeout)
+				slog.Info("peer idle timeout", "addr", conn.RemoteAddr(), "peer", sc.PeerID(), "idle", s.idleTimeout)
+			case errors.Is(err, secure.ErrAuthFailed):
+				// 会话已建立却解不开，只可能是对端有 bug 或有人在中途改动字节。
+				slog.Warn("message authentication failed", "addr", conn.RemoteAddr(), "peer", sc.PeerID())
 			default:
-				slog.Warn("read failed", "addr", conn.RemoteAddr(), "err", err)
+				slog.Warn("read failed", "addr", conn.RemoteAddr(), "peer", sc.PeerID(), "err", err)
 			}
 			return
 		}
+
 		if s.onMsg != nil {
-			s.onMsg(conn.RemoteAddr(), m)
+			s.onMsg(conn.RemoteAddr(), protocol.Message{
+				Type: protocol.Type(typ),
+				// 身份取自会话，不取自报文。报文里根本没有这个字段。
+				From: sc.PeerID(),
+				Body: string(body),
+			})
 		}
 	}
 }

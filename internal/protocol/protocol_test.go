@@ -1,62 +1,43 @@
 package protocol
 
-import (
-	"bufio"
-	"encoding/json"
-	"net"
-	"testing"
-	"time"
-)
+import "testing"
 
-// TestWriteMessageFraming 验证写出的一条消息以换行结尾且可被完整解析。
-func TestWriteMessageFraming(t *testing.T) {
-	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
-
-	go WriteMessage(a, Message{Type: "chat", From: "alice", Body: "hello"})
-
-	reader := bufio.NewReader(b)
-	line, err := reader.ReadString('\n')
-	if err != nil {
-		t.Fatalf("ReadString: %v", err)
+// TestTypeWireValuesAreStable 钉住每种消息类型的线上取值。
+//
+// 这些数字直接进入加密帧的帧头：旧版本节点会按旧含义解释它们，所以重排或复用
+// 号段等于静默地改变协议。这条测试的作用是让"顺手调一下顺序"立刻变成一次失败的
+// 构建，而不是一次线上的行为漂移。
+func TestTypeWireValuesAreStable(t *testing.T) {
+	cases := []struct {
+		typ  Type
+		want uint8
+	}{
+		{TypeChat, 1},
+		{TypeGreeting, 2},
 	}
-	var m Message
-	if err := json.Unmarshal([]byte(line), &m); err != nil {
-		t.Fatalf("Unmarshal: %v", err)
-	}
-	want := Message{Type: "chat", From: "alice", Body: "hello"}
-	if m != want {
-		t.Errorf("got %+v, want %+v", m, want)
+
+	for _, tc := range cases {
+		if got := uint8(tc.typ); got != tc.want {
+			t.Errorf("%v 的线上取值是 %d，期望 %d", tc.typ, got, tc.want)
+		}
 	}
 }
 
-// TestTwoMessagesStaySeparate 验证连续写出的两条消息不会粘连。
-func TestTwoMessagesStaySeparate(t *testing.T) {
-	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
+// TestTypeString 验证类型名字可读，且未登记的类型不会被静默显示成空字符串。
+func TestTypeString(t *testing.T) {
+	cases := []struct {
+		typ  Type
+		want string
+	}{
+		{TypeChat, "chat"},
+		{TypeGreeting, "greeting"},
+		{0, "type(0)"},
+		{99, "type(99)"},
+	}
 
-	// 设读超时：写入方出错时测试直接失败，而不是一直挂住。
-	b.SetReadDeadline(time.Now().Add(2 * time.Second))
-
-	go func() {
-		WriteMessage(a, Message{Type: "chat", From: "alice", Body: "first"})
-		WriteMessage(a, Message{Type: "chat", From: "alice", Body: "second"})
-	}()
-
-	reader := bufio.NewReader(b)
-	for i, want := range []string{"first", "second"} {
-		line, err := reader.ReadString('\n')
-		if err != nil {
-			t.Fatalf("message %d: ReadString: %v", i, err)
-		}
-		var m Message
-		if err := json.Unmarshal([]byte(line), &m); err != nil {
-			t.Fatalf("message %d: Unmarshal: %v", i, err)
-		}
-		if m.Body != want {
-			t.Errorf("message %d: Body = %q, want %q", i, m.Body, want)
+	for _, tc := range cases {
+		if got := tc.typ.String(); got != tc.want {
+			t.Errorf("Type(%d).String() = %q，期望 %q", uint8(tc.typ), got, tc.want)
 		}
 	}
 }
