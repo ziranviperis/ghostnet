@@ -102,7 +102,7 @@ func runStart(args []string) error {
 		noHistory: *noHistory,
 	}
 	if err := runDaemon(ctx, dconf); err != nil {
-		return fmt.Errorf("启动失败：%w（若提示端口被占用，可能已有一个 ghost 在运行）", err)
+		return fmt.Errorf("启动失败：%w（若提示端口被占用，可能已有一个 ghostnet 在运行）", err)
 	}
 	return nil
 }

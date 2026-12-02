@@ -35,7 +35,7 @@ go install github.com/ziranviperis/ghostnet@latest
 ```bash
 git clone https://github.com/ziranviperis/ghostnet.git
 cd ghostnet
-go build -o ghost .
+go build -o ghostnet .
 ```
 
 需要 Go 1.27 或更新版本。
@@ -47,7 +47,7 @@ go build -o ghost .
 在**两台**同一局域网内的机器上各运行：
 
 ```bash
-ghost start
+ghostnet start
 ```
 
 第一次启动会做三件事，并且**都在进入界面之前打印在命令行上**：
@@ -72,10 +72,10 @@ level=INFO msg="准备启动" name=alice-pc port=9000
 ### 命令
 
 ```
-ghost start [flags]       正常启动：读配置、补齐首次运行所需的身份与名字，再进界面
-ghost listen              仅运行 TCP 服务端，把收到的消息写入日志（调试用）
-ghost dial                向本机 9000 端口发送一条测试消息（调试用）
-ghost daemon [flags]      低层启动入口，参数全部显式给出（调试与自动化用）
+ghostnet start [flags]       正常启动：读配置、补齐首次运行所需的身份与名字，再进界面
+ghostnet listen              仅运行 TCP 服务端，把收到的消息写入日志（调试用）
+ghostnet dial                向本机 9000 端口发送一条测试消息（调试用）
+ghostnet daemon [flags]      低层启动入口，参数全部显式给出（调试与自动化用）
 ```
 
 ### 参数
@@ -174,8 +174,8 @@ TCP 服务是**双栈监听**的，同一个端口同时接受 IPv4 与 IPv6；�
 组播在真实网络中相当脆弱。发现不了节点时，**先开 `--debug` 看 `iface=` 字段**，再往下猜：
 
 ```bash
-ghost start --debug          # 名字与端口从配置读
-ghost daemon --name alice --debug   # 想显式指定每一个参数时
+ghostnet start --debug          # 名字与端口从配置读
+ghostnet daemon --name alice --debug   # 想显式指定每一个参数时
 ```
 
 - **`--debug` 里一个 `peer seen` 都没有** —— 组播没通。常见原因是对端在另一个网段、Wi-Fi 接入点开了客户端隔离，或者虚拟机的网卡不是桥接。

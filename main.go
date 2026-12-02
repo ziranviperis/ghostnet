@@ -403,7 +403,7 @@ func defaultName(id *identity.Identity) string {
 
 // usage 打印子命令列表。
 func usage() {
-	fmt.Println("usage: ghost <start|listen|dial|daemon>")
+	fmt.Println("usage: ghostnet <start|listen|dial|daemon>")
 }
 
 // main 程序入口：初始化日志，再按命令行参数分发到各子命令。
