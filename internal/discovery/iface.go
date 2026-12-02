@@ -45,6 +45,63 @@ func LocalInterfaces() ([]Candidate, error) {
 	return out, nil
 }
 
+// LocalIPv6 返回可以对外宣告的 IPv6 地址，去重后返回。
+//
+// 这里只取**全局单播与唯一本地地址（ULA）**，跳过链路本地。原因是链路本地地址必须
+// 带上本机网卡的 zone（`fe80::1%ens33`）才能拨号，而那个 zone 名字只在我这一侧有
+// 意义；把它写进档案发给对端，对方拿到的是一串无法使用的地址。
+//
+// 与 LocalInterfaces 不同，这里不要求网卡支持组播：这个地址只用于被直接拨号，
+// 不参与任何广播。
+func LocalIPv6() ([]net.IP, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, fmt.Errorf("list interfaces: %w", err)
+	}
+
+	seen := make(map[string]struct{}, len(ifaces))
+	var out []net.IP
+	for _, iface := range ifaces {
+		addrs, err := iface.Addrs()
+		if err != nil {
+			// 单张网卡取地址失败只跳过它，理由同 LocalInterfaces。
+			continue
+		}
+		for _, ip := range selectIPv6(addrs) {
+			if _, dup := seen[ip.String()]; dup {
+				continue
+			}
+			seen[ip.String()] = struct{}{}
+			out = append(out, ip)
+		}
+	}
+	return out, nil
+}
+
+// selectIPv6 从一张网卡的地址中挑出可宣告的 IPv6 地址。
+//
+// 跳过：IPv4、链路本地、回环、组播、未指定。addrs 中非 *net.IPNet 的元素直接忽略。
+//
+// 这是纯函数，只依赖入参，便于用构造出来的地址做表驱动测试。
+func selectIPv6(addrs []net.Addr) []net.IP {
+	var out []net.IP
+	for _, addr := range addrs {
+		ipnet, ok := addr.(*net.IPNet)
+		if !ok {
+			continue
+		}
+		ip := ipnet.IP
+		if ip.To4() != nil {
+			continue // 是 IPv4
+		}
+		if ip.IsUnspecified() || ip.IsLoopback() || ip.IsLinkLocalUnicast() || ip.IsMulticast() {
+			continue
+		}
+		out = append(out, ip)
+	}
+	return out
+}
+
 // selectIPv4 从一张网卡的标志与地址中选出用于发现的那个 IPv4 地址。
 //
 // 判定顺序：必须启用（FlagUp）、必须支持组播（FlagMulticast）、必须不是

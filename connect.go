@@ -86,8 +86,15 @@ func parseConnectAddr(s string) (transport.Endpoint, error) {
 		return transport.Endpoint{}, errors.New("地址里缺少主机部分")
 	}
 
+	// 判 IPv6 时先剥掉 zone：链路本地地址写成 [fe80::1%ens33]:9201 时，
+	// net.ParseIP 会因为那个 %ens33 返回 nil，直接判成 IPv4 就错了。
+	// zone 本身要留在 Addr 里，拨号时它是必需的。
+	hostNoZone := host
+	if i := strings.LastIndex(host, "%"); i >= 0 {
+		hostNoZone = host[:i]
+	}
 	network := transport.NetworkTCP
-	if ip := net.ParseIP(host); ip != nil && ip.To4() == nil {
+	if ip := net.ParseIP(hostNoZone); ip != nil && ip.To4() == nil {
 		network = transport.NetworkTCP6
 	}
 
@@ -99,11 +106,19 @@ func parseConnectAddr(s string) (transport.Endpoint, error) {
 }
 
 // endpointFromAddr 把 socket 地址转成 Endpoint。
+//
+// socket 地址本身可能已经是 IPv6（形如 [fd00::165]:60218），按冒号数量粗判网络类型，
+// 只用于展示，不影响拨号。
 func endpointFromAddr(a net.Addr) transport.Endpoint {
 	if a == nil {
 		return transport.Endpoint{}
 	}
-	return transport.Endpoint{Network: transport.NetworkTCP, Addr: a.String()}
+	host, _, err := net.SplitHostPort(a.String())
+	network := transport.NetworkTCP
+	if err == nil && strings.Contains(host, ":") {
+		network = transport.NetworkTCP6
+	}
+	return transport.Endpoint{Network: network, Addr: a.String()}
 }
 
 // endpointsFromProfile 把对端自报的档案地址转成 Endpoint 列表。
@@ -122,12 +137,19 @@ func endpointsFromProfile(p secure.Profile) []transport.Endpoint {
 //
 // 地址取自本机可用的组播网卡：对手动连接来说，这是对端唯一能拿到的"我该往哪儿连
 // 回来"的信息——它自己的 socket 层只看得到我们的临时源端口。
-func localProfile(name string, port uint16, ifaces []discovery.Candidate) secure.Profile {
+func localProfile(name string, port uint16, ifaces []discovery.Candidate, v6 []net.IP) secure.Profile {
+	portText := strconv.Itoa(int(port))
 	p := secure.Profile{Name: name}
 	for _, c := range ifaces {
 		p.Endpoints = append(p.Endpoints, secure.ProfileEndpoint{
 			Network: transport.NetworkTCP,
-			Addr:    net.JoinHostPort(c.IP.String(), strconv.Itoa(int(port))),
+			Addr:    net.JoinHostPort(c.IP.String(), portText),
+		})
+	}
+	for _, ip := range v6 {
+		p.Endpoints = append(p.Endpoints, secure.ProfileEndpoint{
+			Network: transport.NetworkTCP6,
+			Addr:    net.JoinHostPort(ip.String(), portText),
 		})
 	}
 	return p

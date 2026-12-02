@@ -1,9 +1,11 @@
 package main
 
 import (
+	"net"
 	"testing"
 	"time"
 
+	"github.com/ziranviperis/ghostnet/internal/discovery"
 	"github.com/ziranviperis/ghostnet/internal/peer"
 	"github.com/ziranviperis/ghostnet/internal/secure"
 	"github.com/ziranviperis/ghostnet/internal/transport"
@@ -21,6 +23,7 @@ func TestParseConnectAddr(t *testing.T) {
 		{name: "IPv4", in: "172.16.181.165:9201", wantNetwork: transport.NetworkTCP, wantAddr: "172.16.181.165:9201"},
 		{name: "首尾空白", in: "  172.16.181.165:9201  ", wantNetwork: transport.NetworkTCP, wantAddr: "172.16.181.165:9201"},
 		{name: "IPv6", in: "[2408:8207::5]:9202", wantNetwork: transport.NetworkTCP6, wantAddr: "[2408:8207::5]:9202"},
+		{name: "带 zone 的链路本地", in: "[fe80::1%ens33]:9202", wantNetwork: transport.NetworkTCP6, wantAddr: "[fe80::1%ens33]:9202"},
 		{name: "主机名", in: "peer.local:9201", wantNetwork: transport.NetworkTCP, wantAddr: "peer.local:9201"},
 		{name: "缺端口", in: "172.16.181.165", wantErr: true},
 		{name: "缺主机", in: ":9201", wantErr: true},
@@ -122,13 +125,35 @@ func TestConnectFailureLeavesStoreUntouched(t *testing.T) {
 	}
 }
 
-// TestLocalProfileAdvertisesListenPort 验证本端档案里带上了自己的监听端口。
+// TestLocalProfileAdvertisesListenPort 验证本端档案里带上了自己的监听端口，
+// 并且 IPv4 与 IPv6 地址分别标上正确的 network。
 func TestLocalProfileAdvertisesListenPort(t *testing.T) {
-	prof := localProfile("alpha", 9201, nil)
+	prof := localProfile("alpha", 9201, nil, nil)
 	if prof.Name != "alpha" {
 		t.Errorf("名字是 %q", prof.Name)
 	}
 	if len(prof.Endpoints) != 0 {
 		t.Errorf("没有网卡时不该编出地址：%+v", prof.Endpoints)
+	}
+}
+
+// TestLocalProfileIncludesIPv6 验证 IPv6 地址被标成 tcp6 并带上监听端口。
+//
+// 标错 network 的后果很隐蔽：对端会用 "tcp" 去拨一个 IPv6 字面量，连接直接失败，
+// 而档案里看起来一切正常。
+func TestLocalProfileIncludesIPv6(t *testing.T) {
+	ifaces := []discovery.Candidate{{Name: "eth0", Index: 1, IP: net.ParseIP("172.16.181.165")}}
+	v6 := []net.IP{net.ParseIP("fd00::165")}
+
+	prof := localProfile("alpha", 9201, ifaces, v6)
+	if len(prof.Endpoints) != 2 {
+		t.Fatalf("期望 2 个地址，实际 %d 个：%+v", len(prof.Endpoints), prof.Endpoints)
+	}
+
+	if prof.Endpoints[0].Network != transport.NetworkTCP || prof.Endpoints[0].Addr != "172.16.181.165:9201" {
+		t.Errorf("IPv4 地址不对：%+v", prof.Endpoints[0])
+	}
+	if prof.Endpoints[1].Network != transport.NetworkTCP6 || prof.Endpoints[1].Addr != "[fd00::165]:9201" {
+		t.Errorf("IPv6 地址不对：%+v", prof.Endpoints[1])
 	}
 }

@@ -162,3 +162,82 @@ func TestLocalInterfaces(t *testing.T) {
 	}
 	t.Logf("本机可用网卡 %d 张：%v", len(got), got)
 }
+
+// TestSelectIPv6 验证只挑可宣告的 IPv6 地址。
+//
+// 链路本地必须排除：它需要带上本机网卡的 zone 才能拨号，而 zone 名字只在我这一侧
+// 有意义，发给对端等于给一串废地址。
+func TestSelectIPv6(t *testing.T) {
+	v6Net := func(s string) *net.IPNet {
+		ip := net.ParseIP(s)
+		if ip == nil {
+			t.Fatalf("解析 %q 失败", s)
+		}
+		bits := 128
+		if ip.To4() != nil {
+			bits = 32
+		}
+		return &net.IPNet{IP: ip, Mask: net.CIDRMask(bits, bits)}
+	}
+
+	cases := []struct {
+		name  string
+		addrs []net.Addr
+		want  []string
+	}{
+		{
+			name:  "全局单播可取",
+			addrs: []net.Addr{v6Net("2408:8207::5")},
+			want:  []string{"2408:8207::5"},
+		},
+		{
+			name:  "唯一本地地址可取",
+			addrs: []net.Addr{v6Net("fd00::165")},
+			want:  []string{"fd00::165"},
+		},
+		{
+			name:  "链路本地被排除",
+			addrs: []net.Addr{v6Net("fe80::1")},
+			want:  nil,
+		},
+		{
+			name:  "回环被排除",
+			addrs: []net.Addr{v6Net("::1")},
+			want:  nil,
+		},
+		{
+			name:  "未指定被排除",
+			addrs: []net.Addr{v6Net("::")},
+			want:  nil,
+		},
+		{
+			name:  "IPv4 被排除",
+			addrs: []net.Addr{v6Net("172.16.181.165")},
+			want:  nil,
+		},
+		{
+			name:  "混合时只留可宣告的",
+			addrs: []net.Addr{v6Net("fe80::1"), v6Net("fd00::165"), v6Net("2408:8207::5")},
+			want:  []string{"fd00::165", "2408:8207::5"},
+		},
+		{
+			name:  "非 IPNet 被跳过",
+			addrs: []net.Addr{&net.IPAddr{IP: net.ParseIP("fd00::1")}},
+			want:  nil,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := selectIPv6(tc.addrs)
+			if len(got) != len(tc.want) {
+				t.Fatalf("得到 %v，期望 %v", got, tc.want)
+			}
+			for i := range tc.want {
+				if got[i].String() != tc.want[i] {
+					t.Errorf("第 %d 个是 %s，期望 %s", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}

@@ -104,7 +104,9 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	listenAddr := net.JoinHostPort("0.0.0.0", strconv.Itoa(int(cfg.port)))
+	// 空主机走双栈：Go 在支持的平台上绑一个 IPv6 socket 并关掉 V6ONLY，同一个端口
+	// 同时接受 IPv4 与 IPv6。写死 0.0.0.0 会把入站锁死在 IPv4 上。
+	listenAddr := net.JoinHostPort("", strconv.Itoa(int(cfg.port)))
 	ln, err := transport.Listen(transport.Endpoint{Network: transport.NetworkTCP, Addr: listenAddr})
 	if err != nil {
 		return err
@@ -127,7 +129,11 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 	if err != nil {
 		slog.Warn("cannot enumerate interfaces for local profile", "err", err)
 	}
-	local := localProfile(cfg.name, cfg.port, ifaces)
+	v6, err := discovery.LocalIPv6()
+	if err != nil {
+		slog.Warn("cannot enumerate IPv6 addresses for local profile", "err", err)
+	}
+	local := localProfile(cfg.name, cfg.port, ifaces, v6)
 	sendFn := newSender(cfg.id, local).Send
 	connectFn := connector{me: cfg.id, store: store, local: local}.Connect
 
