@@ -296,30 +296,38 @@ func (e Endpoint) Key() string     // 归一化后用于去重
 
 `Network` 是 `net.Dial` 的第一个参数，所以 `tcp` / `tcp6` 直接可用。**有线、无线、IPv4、IPv6 全都是 TCP**，操作系统层面不区分前两者，后两者只是 network 参数不同（实际上 `net.Listen("tcp", ...)` 在多数平台已经是双栈）。
 
-### 2.3 来源与过期
+### 2.3 来源与过期（已实现）
+
+来源字段唯一的职责是**决定这个地址什么时候过期**，所以只有两类：
 
 ```go
-type Endpoint struct {
-	Network string
-	Addr    string
-	Source  Source    // announce | manual | persisted
-	LastOK  time.Time // 最近一次成功握手
-	Failed  int       // 连续失败次数，用于退避
-}
+type Source uint8
+
+const (
+	SourceAnnounce Source = 1 // 发现层听到的，静默即过期
+	SourceManual   Source = 2 // 用户手动加的，永不自动删除
+)
 ```
+
+> [!NOTE]
+> 早先这里列了第三种 `persisted`，实现时发现它是多余的：持久化的只有手动地址，重启读回来它仍然是「用户添加的」。来源描述的**不是「从哪儿读到的」，而是「谁在维护它」**。
 
 | 来源 | 谁写入 | 过期时 |
 |---|---|---|
 | `announce` | 发现层 | 超时即删 |
 | `manual` | `/connect` | 永不自动删 |
-| `persisted` | 磁盘恢复 | 永不自动删 |
 
-合并规则：按 `(Network, Addr)` 去重；`announce` 来源刷新 `LastSeen`，另外两类保留。
+合并规则（`Observe`）三条，每条都对应一个真实会踩到的坑：
 
-这会推翻 `peer` 包现在「一个节点只保留一个地址」的语义，`Upsert` 要改成 **Merge**（逐条合并 Endpoint，而不是整条覆盖），`Expire` 要只清理 announce 来源的条目。相关测试跟着改。
+1. 按 `(Network, Addr)` 去重，同一个地址只刷新新鲜度；
+2. **已经存在且是 manual 的，保持 manual**——用户明确加过的地址，不能因为听到一次广播就变成会过期的，否则对方一停播它就消失了；
+3. 否则作为 announce 地址追加。
 
-> [!WARNING]
-> `Upsert` 的整条覆盖语义是当前最大的隐患：现在每次 announce 都会用零值重建整条记录。如果直接在这上面加字段，`Verified` 状态会被每 3 秒清一次，界面上的标记一直闪。
+`Expire` 只淘汰 announce 来源；一个节点只要还剩任何地址就保留，一个都不剩才删掉整条记录。
+
+`Upsert` 的整条覆盖语义已经删除。留着它等于留着一个能把用户手动地址冲掉的入口，而这正是先前最大的隐患。
+
+`LastSeen` 也从 `Peer` 结构体上移走了：一个节点挂多个地址时，每个地址各自的新鲜度不同，节点的时间戳只能是个派生量（取最晚的那个）。
 
 ### 2.4 拨号顺序与失败记忆
 
@@ -329,6 +337,9 @@ type Endpoint struct {
 
 - **每个地址单独记失败状态**（时间 + 退避次数），短期内不再尝试；
 - **排序**：上次成功的排最前（粘性），然后是 announce 的局域网地址，最后是手动 / 公网地址。
+
+> [!NOTE]
+> 失败状态**不进 `peer.Store`**。Store 存的是关于世界的**事实**（这个地址存在、多久没听到、谁提供的），而连不上是**本进程的经验**。混进去的后果很具体：`peers.json` 会把失败计数一起落盘，重启后带着上一个进程留下的退避状态。
 
 串行 + 退避是这一阶段的选择。并行拨号（happy eyeballs）更快，但会让对端看到多个连接、多建几个会话，握手成本翻倍，留到实测不够时再评估。
 
@@ -468,27 +479,28 @@ M3 引入 `Announce.Addrs` 时，发现层还会再升一级。
 已完成：
 
 ```
-0. 拨号收敛                     ✓
-1. internal/secure 独立实现     ✓
-2. 接线 server / sender         ✓
-3. 发现层版本升 2 + 三节点验证   ✓
+0. 拨号收敛                                    ✓
+1. internal/secure 独立实现                    ✓
+2. 接线 server / sender                        ✓
+3. 发现层版本升 2 + 三节点验证                  ✓
+4. transport.Dial / Listener + Endpoint 类型   ✓（无行为变化）
+5. Peer.Endpoints + 来源标记 + Store 合并      ✓（含 AddManual）
 ```
 
 剩余顺序：
 
 ```
-4. transport.Dial / Listener + Endpoint 类型（只实现 tcp，无行为变化）
-5. Peer.Endpoints + 来源标记 + Store 合并 / Expire 按来源
-6. 拨号排序 + 每地址失败退避
+6. 拨号排序 + 每地址失败退避（失败状态留在拨号器里）
 7. profile 帧 + secure.Version 升 2（与 8 必须同一次提交）
-8. 手动连接 /connect + Expire 修正
+8. 手动连接 /connect（合并 5b：让 Online 判据生效）
 9. Endpoint 一路带到界面：出站显示实际地址，入站显示 socket 地址 + 对端自报地址
 10. 持久化（一次吸收前面引入的全部字段）
 ```
 
-顺序上的两条硬约束：
+顺序上的三条硬约束：
 
 - **7 和 8 必须一起上**，因为 profile 帧是会话层版本变更，三台 VM 会同时失去互通。
+- **5b 不单独做**：判据 `Online()` 只有在存在手动来源时才和「是否在快照里」有区别，而 `AddManual` 目前没有调用方。它必须和 `/connect` 一起落地，否则为了测试就得造一个马上要删的临时入口。
 - **持久化仍然放最后**：`Verified`、多地址、来源标记都是前面几步才长出来的字段，先做等于先写 schema 再立刻迁移。
 
 ---
