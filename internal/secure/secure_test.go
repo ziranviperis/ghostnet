@@ -269,9 +269,9 @@ func TestInitiatorRejectsReplayedHelloAck(t *testing.T) {
 	recordedRaw, serverRaw := connectedPair(t)
 	rec := &recordingConn{Conn: recordedRaw}
 	go func() {
-		if _, err := accept(serverRaw, idB, Profile{}, rand.Reader, 3*time.Second); err != nil {
-			t.Logf("录制会话的响应方退出: %v", err)
-		}
+		// 不在 goroutine 里调 t.*：测试函数可能已经返回，那会和 testing 包的内部
+		// 状态竞争。-race 抓到过这个。
+		_, _ = accept(serverRaw, idB, Profile{}, rand.Reader, 3*time.Second)
 	}()
 	if _, err := dial(rec, idA, idB.ID(), Profile{}, rand.Reader, 3*time.Second); err != nil {
 		t.Fatalf("首次握手应当成功: %v", err)
@@ -306,19 +306,20 @@ func TestInitiatorRejectsReplayedHelloAck(t *testing.T) {
 // 它复用了被测代码的 transcript、签名与派生逻辑，因此矩阵里"原样通过"那一轮必须能
 // 让发起方把整个会话建起来——那是整个矩阵的锚点。少了它，每一条"应该失败"都可能
 // 只是因为夹具本身就不对。
-func fakeResponder(t *testing.T, conn net.Conn, idR *identity.Identity, mutate func(*helloFrame)) {
-	t.Helper()
+//
+// 刻意不接 *testing.T：这个函数跑在 goroutine 里，测试函数可能先返回，那时再调
+// t.Logf 会和 testing 包的内部状态竞争（-race 抓到过）。夹具出问题的表现会是发起方
+// 那侧的握手失败或超时，断言照样看得见。
+func fakeResponder(conn net.Conn, idR *identity.Identity, mutate func(*helloFrame)) {
 	br := bufio.NewReader(conn)
 
 	var hello helloFrame
 	if err := readJSON(br, &hello); err != nil {
-		t.Logf("假响应方读 hello 失败: %v", err)
 		return
 	}
 
 	eph, nonce, err := newEphemeral(rand.Reader)
 	if err != nil {
-		t.Errorf("假响应方生成临时密钥: %v", err)
 		return
 	}
 
@@ -340,7 +341,6 @@ func fakeResponder(t *testing.T, conn net.Conn, idR *identity.Identity, mutate f
 		mutate(&ack)
 	}
 	if err := writeJSON(conn, ack); err != nil {
-		t.Logf("假响应方写 helloAck 失败: %v", err)
 		return
 	}
 
@@ -352,24 +352,20 @@ func fakeResponder(t *testing.T, conn net.Conn, idR *identity.Identity, mutate f
 
 	ks, err := agreeKeys(eph, hello.Eph, hello.Nonce, nonce, th)
 	if err != nil {
-		t.Logf("假响应方派生密钥失败: %v", err)
 		return
 	}
 	c, err := newConn(conn, br, hello.ID, hello.Pub, false, ks)
 	if err != nil {
-		t.Logf("假响应方建会话失败: %v", err)
 		return
 	}
-	if err := c.exchangeProfile(Profile{}); err != nil {
-		t.Logf("假响应方交换档案失败: %v", err)
-	}
+	_ = c.exchangeProfile(Profile{})
 }
 
 // dialAgainstFake 用假响应方跑一次发起方握手，返回发起方拿到的错误。
 func dialAgainstFake(t *testing.T, idA, idR *identity.Identity, expectID string, mutate func(*helloFrame)) error {
 	t.Helper()
 	clientRaw, serverRaw := connectedPair(t)
-	go fakeResponder(t, serverRaw, idR, mutate)
+	go fakeResponder(serverRaw, idR, mutate)
 	_, err := dial(clientRaw, idA, expectID, Profile{}, rand.Reader, 3*time.Second)
 	return err
 }
@@ -431,9 +427,10 @@ func TestInitiatorRejectsUnexpectedPeer(t *testing.T) {
 
 	clientRaw, serverRaw := connectedPair(t)
 	go func() {
-		if _, err := accept(serverRaw, idActual, Profile{}, rand.Reader, 3*time.Second); err != nil {
-			t.Logf("响应方退出: %v", err)
-		}
+		// 这个响应方注定失败：发起方发现身份不符就直接放弃连接。它的错误没有诊断
+		// 价值，也**不能**在这里调 t.Logf —— 测试函数可能已经返回，那个调用会和
+		// testing 包内部状态竞争。
+		_, _ = accept(serverRaw, idActual, Profile{}, rand.Reader, 3*time.Second)
 	}()
 
 	_, err := dial(clientRaw, idA, idWant.ID(), Profile{}, rand.Reader, 3*time.Second)
