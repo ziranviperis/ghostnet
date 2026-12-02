@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 
@@ -113,5 +114,84 @@ func TestSendWithoutInjectedFuncFailsSafely(t *testing.T) {
 	}
 	if m.statusKind != statusErr {
 		t.Errorf("状态类型是 %v，期望 statusErr", m.statusKind)
+	}
+}
+
+// TestSendReachesManualPeer 钉住手动连接的节点发得出去。
+//
+// 在线判据只看组播广播（peer.Peer.Online），手动地址永远不会让它变绿；早先发送前
+// 只挡一道「不在线」，于是 /connect 的路整个被堵死——而手动连接恰恰是组播失效时
+// 唯一的通路，等于把兜底方案废掉了。
+func TestSendReachesManualPeer(t *testing.T) {
+	m := manualModel(idA, "bob", "172.16.181.28:9000")
+	if len(m.nodes) != 1 {
+		t.Fatalf("节点数 = %d，期望 1", len(m.nodes))
+	}
+	if m.nodes[0].online {
+		t.Fatal("手动登记不该被判为在线（判据只看广播）")
+	}
+
+	var gotTo peer.Peer
+	m.deps.Send = func(to peer.Peer, body string) (peer.Reach, error) {
+		gotTo = to
+		return peer.Reach{}, nil
+	}
+
+	m.input.SetValue("你好")
+	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+
+	if cmd == nil {
+		t.Fatalf("回车后应当返回 tea.Cmd，状态栏却是 %q", m.status)
+	}
+	msg, ok := cmd().(sentMsg)
+	if !ok || msg.err != nil {
+		t.Fatalf("发送结果不对：%+v", msg)
+	}
+	if gotTo.ID != idA {
+		t.Errorf("投给 %q，期望 %q", gotTo.ID, idA)
+	}
+}
+
+// TestSendStillBlocksPeerThatWentSilent 验证「听过、后来静默」的节点仍然被立刻挡回。
+//
+// 给手动地址破例，不代表广播来源的也要放行：那种节点是真走了，拨过去只会白等三秒，
+// 不如马上说清楚。
+func TestSendStillBlocksPeerThatWentSilent(t *testing.T) {
+	p := samplePeer(idA, "alpha")
+	p.Endpoints[0].LastSeen = time.Now().Add(-time.Minute) // 静默一分钟，早过了 10 秒超时
+	m := testModel(100, 30, p)
+
+	sent := false
+	m.deps.Send = func(peer.Peer, string) (peer.Reach, error) {
+		sent = true
+		return peer.Reach{}, nil
+	}
+
+	m.input.SetValue("你好")
+	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+
+	if cmd != nil || sent {
+		t.Error("静默的广播节点不该被拨号")
+	}
+	if !strings.Contains(m.status, "不在线") {
+		t.Errorf("状态栏是 %q，应当提示不在线", m.status)
+	}
+}
+
+// TestTypingReachesInputFromTheStart 验证启动后不用先按 Tab 就能直接打字。
+//
+// textinput.Model.Update 的第一行是"没有焦点就直接返回"，而界面自己的 focus 字段
+// 是 focusInput——看起来一切正常，只有真敲字才会发现没反应。少了 New 里那次显式
+// Focus，症状是"敲什么都没反应，Tab 一圈回来就好了"，很难联想到初始焦点。
+func TestTypingReachesInputFromTheStart(t *testing.T) {
+	m := testModel(100, 30, samplePeer(idA, "alpha"))
+
+	updated, _ := m.Update(tea.KeyMsg{Type: tea.KeyRunes, Runes: []rune("h")})
+	m = updated.(Model)
+
+	if got := m.input.Value(); got != "h" {
+		t.Errorf("输入框里是 %q，期望 h（启动后应当可以直接打字）", got)
 	}
 }

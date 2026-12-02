@@ -240,12 +240,7 @@ func (m Model) renderNodeCard(n node, selected bool, w int) []string {
 		nameStyle = base.Foreground(colDim)
 	}
 
-	statusText := "OFFLINE"
-	statusColor := colFaint
-	if n.online {
-		statusText = "ONLINE"
-		statusColor = colGreen
-	}
+	statusText, statusColor := nodeStatus(n)
 
 	row1 := marker + truncate(nodeName(n), w-len(statusText)-5)
 	gap1 := w - lipgloss.Width(row1) - len(statusText) - 1
@@ -280,6 +275,23 @@ func (m Model) renderNodeCard(n node, selected bool, w int) []string {
 	}
 
 	return []string{line1, line2}
+}
+
+// nodeStatus 返回卡片右上角那个词与它的颜色。
+//
+// 三态是必须的。手动登记的地址永不自动过期，所以它既不是「在线」的证据（对方可能
+// 早关机了），也不该算「离线」——我们只是没听到广播。用两个词表达三种情况，界面
+// 就只能撒谎，而撒谎的代价很具体：/connect 连上之后卡片写着 OFFLINE，用户以为连
+// 失败了。
+func nodeStatus(n node) (string, lipgloss.Color) {
+	switch {
+	case n.online:
+		return "ONLINE", colGreen
+	case n.peer.HasManual():
+		return "MANUAL", colLavender
+	default:
+		return "OFFLINE", colFaint
+	}
 }
 
 // unreadLabel 返回未读条数的文案。
@@ -317,6 +329,8 @@ func (m Model) renderChat(h, w int) string {
 			right = "HISTORY "
 		case cur.online:
 			right = "SESSION ACTIVE "
+		case cur.peer.HasManual():
+			right = "MANUAL ADDRESS "
 		default:
 			right = "OFFLINE "
 		}

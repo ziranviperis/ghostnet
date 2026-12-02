@@ -192,6 +192,11 @@ func New(d Deps) Model {
 	ti.Prompt = ""
 	// 先给一个保守宽度；第一帧 WindowSizeMsg 到达后会按终端宽度重设。
 	ti.Width = 40
+	// 必须显式聚焦。textinput.Model.Update 的第一行就是"没有焦点就直接返回"，
+	// 不给焦点的话启动后敲什么都不会进到输入框里——而界面自己的 focus 字段是
+	// focusInput，看起来一切正常，只有真的敲字才会发现没反应。
+	// 返回值是光标闪烁的命令，已经在 Init 里批量启动了，这里不用管。
+	_ = ti.Focus()
 
 	return Model{
 		deps:    d,
@@ -414,7 +419,14 @@ func (m Model) send() (tea.Model, tea.Cmd) {
 		m.setStatus("还没有发现任何节点", statusErr)
 		return m, nil
 	}
-	if !cur.online {
+	// 最终能不能送到，由拨号结果说了算，这里只挡最没希望的一种：既没有广播证据、
+	// 也没有手动登记的地址。那说明它广播过之后静默了，拨过去大概率白等三秒——
+	// 「临时会话，走了就走」本来就该是这个样子。
+	//
+	// 手动地址不在此列：它永不自动过期，对端可能只是没在广播（组播坏掉的环境正是
+	// 如此），值得拨一次。早先这里挡的是「不在线」一个条件，于是 /connect 连上的
+	// 对端永远被判离线、回车直接被挡回来，把组播失效时唯一的通路废掉了。
+	if !cur.online && !cur.peer.HasManual() {
 		m.setStatus(cur.peer.Name+" 当前不在线", statusErr)
 		return m, nil
 	}

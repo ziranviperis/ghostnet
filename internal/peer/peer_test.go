@@ -356,3 +356,30 @@ func TestOnlineOnlyCountsAnnounceAddresses(t *testing.T) {
 		t.Error("手动地址不能把过期的广播地址撑成在线")
 	}
 }
+
+// TestHasManualCountsOnlyManualAddresses 验证手动来源能被单独认出来。
+//
+// 界面靠它区分「我登记过、但没听到广播」与「听过、后来静默了」——这两种状态对
+// 用户的含义完全不同，前者值得拨一次，后者大概率是对方走了。
+func TestHasManualCountsOnlyManualAddresses(t *testing.T) {
+	now := time.Now()
+
+	manual := Endpoint{Endpoint: ep("10.0.0.1:9000"), Source: SourceManual, LastSeen: now}
+	if !(Peer{ID: "a", Endpoints: []Endpoint{manual}}).HasManual() {
+		t.Error("手动地址应当被认出来")
+	}
+
+	announced := Endpoint{Endpoint: ep("10.0.0.1:9000"), Source: SourceAnnounce, LastSeen: now}
+	if (Peer{ID: "a", Endpoints: []Endpoint{announced}}).HasManual() {
+		t.Error("广播地址不该被当成手动地址")
+	}
+
+	mixed := Peer{ID: "a", Endpoints: []Endpoint{announced, manual}}
+	if !mixed.HasManual() {
+		t.Error("同时挂着两种来源时应当认出手动地址")
+	}
+
+	if (Peer{ID: "a"}).HasManual() {
+		t.Error("没有地址的节点不该报手动")
+	}
+}

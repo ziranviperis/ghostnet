@@ -258,3 +258,38 @@ func TestChatWrapsLongAndMultilineMessages(t *testing.T) {
 		}
 	}
 }
+
+// manualModel 构造一个"只通过 /connect 登记过、从没听到过广播"的节点。
+//
+// 与 testModel 的唯一区别就在这里：那条走 Observe（广播来源），这条走 AddManual。
+func manualModel(id, name, addr string) Model {
+	store := peer.NewStore()
+	store.AddManual(id, name, transport.Endpoint{Network: transport.NetworkTCP, Addr: addr})
+
+	m := New(Deps{
+		SelfID:   strings.Repeat("0", 32),
+		SelfName: "tester",
+		Port:     9101,
+		Store:    store,
+	})
+	m.width, m.height = 100, 30
+	m.input.Width = 96
+	m.refresh()
+	return m
+}
+
+// TestManualPeerCardSaysManual 验证手动登记的节点不被打上 OFFLINE。
+//
+// 这就是三态存在的理由：/connect 明明连上了，卡片却写 OFFLINE，用户只能以为自己
+// 没连上——之前他来问「显示对方不在线」就是这一行字。
+func TestManualPeerCardSaysManual(t *testing.T) {
+	m := manualModel(idA, "bob", "172.16.181.28:9000")
+	view := m.View()
+
+	if !strings.Contains(view, "MANUAL") {
+		t.Error("手动登记的节点应当在卡片上标 MANUAL")
+	}
+	if strings.Contains(view, "OFFLINE") {
+		t.Error("手动登记的节点不该被标成 OFFLINE")
+	}
+}

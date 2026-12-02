@@ -76,6 +76,20 @@ func (p Peer) Online(now time.Time, timeout time.Duration) bool {
 	return false
 }
 
+// HasManual 报告这个节点是否挂着用户手动登记的地址。
+//
+// 这类地址不会因为静默而消失，所以它两头都不占：既不是「在线」的证据（对方可能早
+// 关机了），也不该算「离线」（我们只是没听到广播）。三种情况必须由界面分开表达，
+// 两个词说不了三件事。
+func (p Peer) HasManual() bool {
+	for _, ep := range p.Endpoints {
+		if ep.Source == SourceManual {
+			return true
+		}
+	}
+	return false
+}
+
 // Candidates 返回按优先级排好的可拨号地址。
 //
 // 顺序是「announce 优先，其次 manual」；同一来源内按新鲜度降序——越晚听到的越可能
