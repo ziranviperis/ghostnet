@@ -5,14 +5,15 @@ GHostNet 的发现层依赖 UDP 组播，而组播在真实网络中相当脆弱
 ## 0. 先打开详细日志
 
 ```bash
-ghostnet daemon --name alice --debug
+ghostnet --debug
 ```
 
 Debug 级别会打印每一轮收到的宣告、来源、以及是从哪张网卡收到的。有了这些再往下看。
 
 ```bash
 # 也可以直接看全屏界面运行时的日志文件
-tail -f ~/.config/ghostnet/ghostnet.log
+tail -f ~/Library/Application\ Support/ghostnet/ghostnet.log   # macOS
+tail -f ~/.config/ghostnet/ghostnet.log                        # Linux
 ```
 
 判断方法：
@@ -35,12 +36,21 @@ tail -f ~/.config/ghostnet/ghostnet.log
 GHostNet 会枚举所有支持组播的 IPv4 网卡，在**每张网卡上分别入组并显式指定出口**（`IP_MULTICAST_IF`）。因此路由表里的默认出口不决定它走哪张网卡——先看日志，别猜。
 
 ```bash
-ghostnet daemon --name alice --debug
+ghostnet --debug
 ```
 
 ```powershell
 # Windows：这张机器上程序在哪些网卡上工作
 Get-NetIPInterface -AddressFamily IPv4 | Sort-Object InterfaceMetric
+```
+
+```bash
+# macOS：同一件事
+ifconfig | grep -E "^[a-z0-9]+:|inet "
+networksetup -listallhardwareports
+
+# Linux
+ip -4 addr
 ```
 
 看两个字段：
@@ -68,14 +78,14 @@ VPN 仍然可能造成问题的场景：VPN 客户端自己丢组播、对端其
 
 ---
 
-## 3. 防火墙
+## 3. 防火墙与系统授权
 
 需要放通两个方向：
 
 | 协议 | 端口 | 用途 |
 |---|---|---|
 | UDP | `9999` | 接收宣告 |
-| TCP | 你的 `--port` 端口 | 接收消息 |
+| TCP | `9000`（`config.json` 里的 `port`） | 接收消息 |
 
 ```bash
 # Linux（测试环境用；生产请只放通端口）
@@ -90,6 +100,26 @@ Get-NetFirewallProfile
 
 Windows 上首次运行可执行文件时防火墙会弹窗询问 —— **如果当时点了取消，之后不会再问**，需要手动添加规则。
 
+### macOS：这是本程序在 Mac 上最常见的坑
+
+macOS 15 起，组播收发要过一道「本地网络」隐私授权（TCC）。**没授权时发送会直接失败**，
+日志里是这样的：
+
+```
+level=WARN msg="beacon: send failed" iface=en0 err="…sendto: no route to host"
+```
+
+此时路由表看着完全正常（`224.0.0/4` 挂在网卡上），`/connect` 也能用 —— 因为被拦的是
+组播，不是 TCP。处理顺序：
+
+1. 第一次运行时系统会弹一次「允许…访问本地网络」，点允许；**点了拒绝就得手动来**：
+   系统设置 → 隐私与安全性 → 本地网络，把跑它的终端（Terminal / iTerm / 你打包的 App）打开。
+2. 授权后必须**重启进程**才生效，改完再看 `--debug` 里有没有 `peer seen`。
+3. 从 `cron`、`launchd`、SSH 会话里跑，可能拿不到这个授权；先用普通终端确认能发现，再谈后台化。
+
+> 判断方法：同一条命令重跑一次就好了，说明是授权而不是网络 —— 授权前 en0 与 en5 会
+> **同时**报 `no route to host`，而真实的网络问题通常只影响其中一张网卡。
+
 ---
 
 ## 4. 两台机器是不是共用同一个身份？
@@ -103,7 +133,9 @@ Windows 上首次运行可执行文件时防火墙会弹窗询问 —— **如�
 **解决**：
 
 ```bash
-rm ~/.config/ghostnet/identity.key
+rm ~/Library/Application\ Support/ghostnet/identity.key   # macOS
+rm ~/.config/ghostnet/identity.key                        # Linux
+rm %AppData%\ghostnet\identity.key                        # Windows
 ```
 
 重启后会生成新身份。注意这会丢掉原有身份，之前认识你的人需要重新认识。
@@ -125,6 +157,9 @@ VMware 的 **NAT 和 Host-Only 模式不会转发「宿主机 → 虚拟机」�
 ```bash
 # Linux：确认 9999 端口上确实有 socket 在监听
 ss -ulnp | grep 9999
+
+# macOS：同一件事
+lsof -nP -iUDP:9999
 ```
 
 再结合第 0 节的 Debug 日志判断。
@@ -139,11 +174,14 @@ ss -ulnp | grep 9999
 # Linux
 ss -tlnp | grep 9000
 
+# macOS
+lsof -nP -iTCP:9000 -sTCP:LISTEN
+
 # Windows
 Get-NetTCPConnection -LocalPort 9000
 ```
 
-换一个 `--port` 即可。注意 `--port` 同时用于 TCP 监听和宣告广播，改它不影响 UDP 组播端口。
+改 `config.json` 里的 `port` 即可。这个端口同时用于 TCP 监听和宣告广播，改它不影响 UDP 组播端口。
 
 ---
 
@@ -152,6 +190,6 @@ Get-NetTCPConnection -LocalPort 9000
 请附上以下信息提 Issue：
 
 - 操作系统与版本
-- `ghostnet daemon --debug` 的完整日志
-- 两台机器的 `ip addr` / `ipconfig` 输出
+- `ghostnet --debug` 的完整日志
+- 两台机器的 `ip addr` / `ifconfig` / `ipconfig` 输出
 - 是否有 VPN、虚拟机网卡、多网卡

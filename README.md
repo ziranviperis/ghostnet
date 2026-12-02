@@ -8,8 +8,6 @@
 
 GHostNet 让同一局域网内的设备自动互相发现、识别身份并直接收发消息。启动即用，不需要中心服务器、不需要注册账号、不需要连外网。身份由 Ed25519 公钥派生，消息走点对点 TCP 直连。
 
-![screenshot](docs/screenshot.png)
-
 ---
 
 ## 特性
@@ -47,30 +45,30 @@ go build -o ghostnet .
 在**两台**同一局域网内的机器上各运行：
 
 ```bash
-ghostnet start
+ghostnet
 ```
 
-第一次启动会自动配置目录和私钥以及询问用户名：
+第一次启动会自动配置目录和私钥，并询问一次用户名：
 
 ```
-time=… level=INFO msg="启动 GHostNet" platform=windows/amd64 commit=1fbd42d
-time=… level=INFO msg=配置目录 path=C:\Users\you\AppData\Roaming\ghostnet
+time=… level=INFO msg="启动 GHostNet" platform=darwin/arm64 commit=1fbd42d
+time=… level=INFO msg=配置目录 path="/Users/you/Library/Application Support/ghostnet"
 time=… level=INFO msg=身份密钥 algo=Ed25519 state=新建 id=c5f9d7cf
 time=… level=INFO msg=加密套件 kex=X25519 aead=AES-256-GCM sig=Ed25519
-time=… level=INFO msg=配置文件 path=…\config.json state=未找到，将创建
+time=… level=INFO msg=配置文件 path="…/config.json" state=未找到，将创建
 time=… level=INFO msg=显示名称 state=未设置
 请输入用户名（直接回车使用 "alice-pc"）: alice-pc
 time=… level=INFO msg=显示名称 name=alice-pc
 time=… level=INFO msg=监听端口 port=9000 dual_stack=true
 time=… level=INFO msg=发现组播 group=239.255.42.42 port=9999
 time=… level=INFO msg=历史记录 enabled=true
-time=… level=INFO msg=配置已保存 path=…\config.json
+time=… level=INFO msg=配置已保存 path="…/config.json"
 time=… level=INFO msg=正在启动发现层与消息服务
 ```
 
-之后再启动就只走一遍同样的检查、不再问名字。`--no-history`、`--debug`、`--headless` 仍然可用，`--name` 的含义是「改名并写回配置」。
->
-> 端口是固定值，不需要也不允许在命令行指定，如果需要则修改 `config.json`。
+之后再启动就只走一遍同样的检查、不再问名字。启动参数见下面的「参数」一节。
+
+> 端口是固定值，不在命令行上：要改就改 `config.json`。
 
 几秒内两台机器就会互相显示，`Tab` 切到节点列表，`↑` `↓` 选中对方，`Enter` 开始聊天。
 
@@ -80,25 +78,23 @@ time=… level=INFO msg=正在启动发现层与消息服务
 
 ### 命令
 
+只有一条命令，没有任何子命令：
+
 ```
-ghostnet start [flags]       正常启动：读配置、补齐首次运行所需的身份与名字，再进界面
-ghostnet listen              仅运行 TCP 服务端，把收到的消息写入日志（调试用）
-ghostnet dial                向本机 9000 端口发送一条测试消息（调试用）
-ghostnet daemon [flags]      低层启动入口，参数全部显式给出（调试与自动化用）
+ghostnet [--参数]
 ```
 
 ### 参数
 
-`start` 与 `daemon` 都接受：
-
 | 参数 | 默认值 | 说明 |
 |---|---|---|
+| `--name <名字>` | 空 | 改名并写回配置；留空或与当前相同则什么也不改 |
 | `--headless` | `false` | 强制行式 REPL。stdin 不是终端时会自动降级 |
 | `--debug` | `false` | 输出 Debug 日志，包含每轮广播细节 |
 | `--no-history` | `false` | 不把聊天记录与手动节点写入磁盘（连目录都不会创建） |
 
-只有 `daemon` 才接受 `--name` 与 `--port`；`start` 从配置文件读它们，`--name` 在
-`start` 上的含义是「改名并写回配置」。
+`ghostnet --help` 打印同一份说明。端口不在命令行上：它是固定值，要改就改
+`config.json`。
 
 ### 快捷键
 
@@ -162,8 +158,13 @@ TCP 服务是**双栈监听**的，同一个端口同时接受 IPv4 与 IPv6；�
 
 | 平台 | 路径 |
 |---|---|
-| Linux / macOS | `~/.config/ghostnet/` |
+| macOS | `~/Library/Application Support/ghostnet/` |
+| Linux | `~/.config/ghostnet/` |
 | Windows | `%AppData%\ghostnet\` |
+
+> [!NOTE]
+> 三个路径都由 Go 的 `os.UserConfigDir()` 决定，不额外支持 XDG 之类的覆盖。
+> macOS 上它指向 `~/Library/Application Support`，**不是** `~/.config`。
 
 | 文件 | 说明 |
 |---|---|
@@ -183,11 +184,12 @@ TCP 服务是**双栈监听**的，同一个端口同时接受 IPv4 与 IPv6；�
 组播在真实网络中相当脆弱。发现不了节点时，**先开 `--debug` 看 `iface=` 字段**，再往下猜：
 
 ```bash
-ghostnet start --debug          # 名字与端口从配置读
-ghostnet daemon --name alice --debug   # 想显式指定每一个参数时
+ghostnet --debug                 # 名字与端口都从配置读
+ghostnet --name alice --debug    # 顺便改名
 ```
 
 - **`--debug` 里一个 `peer seen` 都没有** —— 组播没通。常见原因是对端在另一个网段、Wi-Fi 接入点开了客户端隔离，或者虚拟机的网卡不是桥接。
+- **macOS 上第一次运行就 `send failed: no route to host`** —— 「本地网络」隐私授权还没给。系统会弹一次对话框，去「系统设置 → 隐私与安全性 → 本地网络」里放行后再启动。
 - **`iface=` 指向奇怪的网卡** —— 枚举范围太宽，同一条宣告会被处理多次。
 - **装了 VPN 但不一定是元凶** —— 程序对每张候选网卡都显式指定了出口（`IP_MULTICAST_IF`），路由表里的 VPN 优先级不会把它架空。实测过 VPN 在线、组播路由 metric 为 1 的情况下仍然互通。
 - **实在不通就直接指定地址** —— `/connect <ip:port>` 完全绕开发现层。
@@ -228,7 +230,7 @@ ghostnet daemon --name alice --debug   # 想显式指定每一个参数时
 - [x] Ed25519 挑战应答认证
 - [x] 消息加密
 - [x] 手动添加节点（组播失效时的兜底）
-- [ ] 消息持久化
+- [x] 消息持久化
 - [ ] 多地址合并（同一节点多网卡可达）
 - [ ] 文件传输
 
@@ -242,10 +244,10 @@ go vet ./...
 go test ./...
 ```
 
-并发相关代码请带竞态检测运行（Windows 需要 cgo 与一个 C 编译器，如 MinGW 的 gcc）：
+并发相关代码请带竞态检测运行。Linux 与 macOS 装上 Go 就能直接用；Windows 还需要 cgo 与一个 C 编译器（如 MinGW 的 gcc）：
 
 ```bash
-CGO_ENABLED=1 go test -race ./...
+go test -race ./...
 ```
 
 交叉编译到 Linux（静态二进制，目标机无需安装 Go）：
@@ -257,15 +259,26 @@ GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o ghostnet-linux .
 ### 项目结构
 
 ```
-main.go              入口与子命令分发
-server.go            入站 TCP 连接管理
-repl.go              行式 REPL
+main.go              入口、服务装配与收尾顺序
+cli.go               参数解析与首次运行的引导（身份、名字、配置）
+boot.go              启动序列的打印节奏与构建信息
+server.go            入站连接：握手、读循环、空闲超时
+send.go              出站投递：选地址、拨号、每地址失败冷却
+connect.go           手动连接（/connect）与本地档案构造
+history.go           聊天记录与手动节点表的落盘适配
+repl.go              行式 REPL（stdin 不是终端时自动启用）
+logging.go           日志级别与输出重定向
 internal/
   discovery/         纯逻辑：宣告编解码、网卡筛选
   beacon/            运行时：组播 socket、定时广播、收包入表
-  peer/              并发安全的节点表
-  protocol/          TCP 报文格式
+  peer/              并发安全的节点表（多地址 + 来源 + 新鲜度）
+  transport/         按 Endpoint 拨号与监听
+  secure/            握手、会话密钥、加密帧、档案交换
+  protocol/          线上消息词汇
   identity/          Ed25519 身份与持久化
+  config/            用户配置（展示名、端口）
+  persist/           聊天记录与 peers.json
+  atomicfile/        整文件原子替换
   tui/               全屏交互界面
 ```
 
