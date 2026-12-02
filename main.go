@@ -119,9 +119,9 @@ func runDaemon(ctx context.Context, cfg daemonConfig) error {
 	slog.Info("ui ready", "headless", headless, "forced", cfg.headless)
 
 	// 出站发送只有一份实现，两个前端共用同一个函数值。这里构造一次而不是各处
-	// 现造：M2 的加密握手、手动连接都只改 sender 一处，而一旦 sender 带上状态
-	// （会话缓存、调试开关），两个实例就会各持一份，难以察觉。
-	sendFn := sender{me: cfg.id}.Send
+	// 现造：M2 的加密握手、手动连接都只改 sender 一处，而 sender 现在带上了每个
+	// 地址的失败记录——每条消息现造一个的话，失败冷却永远不会生效。
+	sendFn := newSender(cfg.id).Send
 
 	var srv *server
 	var uiDone <-chan struct{}

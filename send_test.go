@@ -79,7 +79,7 @@ func TestSenderWritesChatFrame(t *testing.T) {
 	}()
 
 	to := peerAt(serverID.ID(), "alpha", ln.Addr().String())
-	if err := (sender{me: clientID}).Send(to, "hello 世界"); err != nil {
+	if err := newSender(clientID).Send(to, "hello 世界"); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 
@@ -123,7 +123,7 @@ func TestSenderRejectsWrongPeerIdentity(t *testing.T) {
 	}()
 
 	to := peerAt(expectedID.ID(), "alpha", ln.Addr().String())
-	err = (sender{me: clientID}).Send(to, "hi")
+	err = newSender(clientID).Send(to, "hi")
 	if err == nil {
 		t.Fatal("对端身份不符时投递应当失败")
 	}
@@ -147,11 +147,192 @@ func TestSenderReportsUnreachable(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	err = (sender{me: me}).Send(peerAt("peer", "", addr), "hi")
+	err = newSender(me).Send(peerAt("peer", "", addr), "hi")
 	if err == nil {
 		t.Fatal("往一个没有监听的地址发送应当失败")
 	}
 	if !strings.Contains(err.Error(), "连不上") || !strings.Contains(err.Error(), addr) {
 		t.Errorf("错误信息应当带上目标地址 %s，实际：%v", addr, err)
+	}
+}
+
+// peerWithAddrs 构造一个挂多个地址的节点。
+//
+// 参数顺序就是期望的尝试顺序：Candidates 对同来源按新鲜度降序，所以下标 0 的时间
+// 戳最新、排在最前。
+func peerWithAddrs(id string, addrs ...string) peer.Peer {
+	now := time.Now()
+	p := peer.Peer{ID: id}
+	for i, a := range addrs {
+		p.Endpoints = append(p.Endpoints, peer.Endpoint{
+			Endpoint: transport.Endpoint{Network: transport.NetworkTCP, Addr: a},
+			Source:   peer.SourceAnnounce,
+			LastSeen: now.Add(-time.Duration(i) * time.Second),
+		})
+	}
+	return p
+}
+
+// testEndpoint 构造一个只用于状态记录的地址，不需要真的可达。
+func testEndpoint(addr string) peer.Endpoint {
+	return peer.Endpoint{Endpoint: transport.Endpoint{Network: transport.NetworkTCP, Addr: addr}}
+}
+
+// TestAttemptTimeoutSplitsDialBudget 验证拨号预算按候选数摊分。
+//
+// 三个地址各自等 3 秒就是 9 秒，用户看到的是「转圈然后失败」。
+func TestAttemptTimeoutSplitsDialBudget(t *testing.T) {
+	cases := []struct {
+		n    int
+		want time.Duration
+	}{
+		{0, dialTimeout},
+		{1, dialTimeout},
+		{2, 1500 * time.Millisecond},
+		{3, time.Second},
+		{4, time.Second},
+		{10, minAttemptTimeout},
+	}
+
+	for _, tc := range cases {
+		if got := attemptTimeout(tc.n); got != tc.want {
+			t.Errorf("attemptTimeout(%d) = %v，期望 %v", tc.n, got, tc.want)
+		}
+	}
+}
+
+// TestPlanSkipsAddressThatJustFailed 验证失败过的地址在冷却窗口内被跳过。
+func TestPlanSkipsAddressThatJustFailed(t *testing.T) {
+	s := newSender(testIdentity(t))
+	ep := testEndpoint("10.0.0.1:9000")
+	s.recordFailure(ep.Key())
+
+	ready, backedOff := s.plan([]peer.Endpoint{ep}, time.Now())
+	if len(ready) != 0 {
+		t.Errorf("刚失败的地址仍被排进了尝试队列：%+v", ready)
+	}
+	if len(backedOff) != 1 {
+		t.Errorf("失败地址应当被记入冷却：%+v", backedOff)
+	}
+}
+
+// TestPlanRecoversAfterCooldown 验证冷却窗口过去之后地址重新可用。
+func TestPlanRecoversAfterCooldown(t *testing.T) {
+	s := newSender(testIdentity(t))
+	ep := testEndpoint("10.0.0.1:9000")
+	s.recordFailure(ep.Key())
+
+	ready, _ := s.plan([]peer.Endpoint{ep}, time.Now().Add(failureCooldown+time.Millisecond))
+	if len(ready) != 1 {
+		t.Fatalf("冷却过去之后应当重新可用，实际 ready=%+v", ready)
+	}
+}
+
+// TestPlanRecoversAfterSuccess 验证成功会立刻清掉失败标记，不必等冷却走完。
+func TestPlanRecoversAfterSuccess(t *testing.T) {
+	s := newSender(testIdentity(t))
+	ep := testEndpoint("10.0.0.1:9000")
+	s.recordFailure(ep.Key())
+	s.recordSuccess(ep.Key())
+
+	if ready, _ := s.plan([]peer.Endpoint{ep}, time.Now()); len(ready) != 1 {
+		t.Errorf("成功之后应当立刻可用，实际被跳过了")
+	}
+}
+
+// TestPlanPutsLastSuccessFirst 验证上次成功过的地址被提到最前（粘性）。
+func TestPlanPutsLastSuccessFirst(t *testing.T) {
+	s := newSender(testIdentity(t))
+	first := testEndpoint("10.0.0.1:9000")
+	second := testEndpoint("10.0.0.2:9000")
+
+	s.recordSuccess(second.Key())
+
+	ready, _ := s.plan([]peer.Endpoint{first, second}, time.Now())
+	if len(ready) != 2 {
+		t.Fatalf("期望 2 个候选，实际 %d 个", len(ready))
+	}
+	if ready[0].Key() != second.Key() {
+		t.Errorf("首选是 %q，期望上次成功的那个", ready[0].Addr)
+	}
+}
+
+// TestSendTriesNextAddressWhenFirstIsDead 验证首选地址不通时会继续试下一个。
+func TestSendTriesNextAddressWhenFirstIsDead(t *testing.T) {
+	serverID, clientID := testIdentity(t), testIdentity(t)
+
+	// 一个已经关掉的端口：连它必然被拒。
+	dead, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	deadAddr := dead.Addr().String()
+	if err := dead.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	live, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer live.Close()
+
+	got := make(chan string, 1)
+	go func() {
+		conn, err := live.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		sc, err := secure.Accept(conn, serverID)
+		if err != nil {
+			t.Logf("服务端握手失败: %v", err)
+			return
+		}
+		_, body, err := sc.ReadMessage()
+		if err != nil {
+			t.Logf("服务端读取消息失败: %v", err)
+			return
+		}
+		got <- string(body)
+	}()
+
+	to := peerWithAddrs(serverID.ID(), deadAddr, live.Addr().String())
+	if err := newSender(clientID).Send(to, "second-address-works"); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+
+	select {
+	case body := <-got:
+		if body != "second-address-works" {
+			t.Errorf("收到 %q", body)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("第二个地址没有收到消息")
+	}
+}
+
+// TestSendFailsFastWhenAllAddressesJustFailed 验证全部地址都在冷却里时立刻报错，
+// 而不是又挨一轮超时。
+func TestSendFailsFastWhenAllAddressesJustFailed(t *testing.T) {
+	s := newSender(testIdentity(t))
+	to := peerWithAddrs("peer", "10.255.255.1:9000")
+	s.recordFailure(to.Endpoints[0].Key())
+
+	err := s.Send(to, "hi")
+	if err == nil {
+		t.Fatal("全部地址都在冷却里时应当失败")
+	}
+	if !strings.Contains(err.Error(), "刚刚失败过") {
+		t.Errorf("错误应当说明地址在冷却中，实际：%v", err)
+	}
+}
+
+// TestSendWithoutAddress 验证没有地址时不 panic，而是给出明确错误。
+func TestSendWithoutAddress(t *testing.T) {
+	s := newSender(testIdentity(t))
+	if err := s.Send(peer.Peer{ID: "peer"}, "hi"); err == nil {
+		t.Fatal("没有地址时发送应当失败")
 	}
 }
