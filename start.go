@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -36,37 +37,46 @@ func runStart(args []string) error {
 	}
 
 	interactive := stdinIsTTY()
-	boot := newBootOut(os.Stderr, interactive)
-	boot.banner()
-	boot.line("构建信息", buildDesc())
+	boot := newBootLog(interactive)
+
+	commit, platform := buildInfo()
+	banner := []any{"platform", platform}
+	if commit != "" {
+		banner = append(banner, "commit", commit)
+	}
+	boot.step("启动 GHostNet", banner...)
 
 	dir, err := identity.ConfigDir()
 	if err != nil {
 		return fmt.Errorf("定位配置目录: %w", err)
 	}
+	boot.step("配置目录", "path", dir)
 
 	id, created, err := ensureIdentity(dir)
 	if err != nil {
 		return err
 	}
-	boot.line("身份密钥", identityDesc(id, created))
-	boot.line("加密套件", "X25519 · AES-256-GCM")
-	boot.line("配置目录", dir)
+	state := "已加载"
+	if created {
+		state = "新建"
+	}
+	boot.step("身份密钥", "algo", "Ed25519", "state", state, "id", identity.ShortID(id.ID()))
+	boot.step("加密套件", "kex", "X25519", "aead", "AES-256-GCM", "sig", "Ed25519")
 
 	cfg, found, err := config.Load(dir)
 	if err != nil {
 		return err
 	}
 	if found {
-		boot.line("配置文件", config.Path(dir))
+		boot.step("配置文件", "path", config.Path(dir))
 	} else {
-		boot.line("配置文件", "未找到，将创建")
+		boot.step("配置文件", "path", config.Path(dir), "state", "未找到，将创建")
 	}
 
 	changed := !found
 	if cfg.Name == "" {
 		// 只说明"没设置"，具体问什么交给紧接着的提示行——否则同一个信息会出现三遍。
-		boot.line("显示名称", "未设置")
+		boot.step("显示名称", "state", "未设置")
 		picked, err := askName(defaultName(id), interactive, os.Stdin)
 		if err != nil {
 			return err
@@ -81,30 +91,26 @@ func runStart(args []string) error {
 		cfg.Name = strings.TrimSpace(*name)
 		changed = true
 	}
-	boot.line("显示名称", cfg.Name)
+	boot.step("显示名称", "name", cfg.Name)
 
 	if cfg.Port == 0 {
 		cfg.Port = config.DefaultPort
 		changed = true
 	}
-	boot.line("监听端口", fmt.Sprintf("%d（IPv4 + IPv6）", cfg.Port))
-	boot.line("发现组播", fmt.Sprintf("%s:%d", discovery.Group, discovery.Port))
-
-	historyState := "已启用"
-	if *noHistory {
-		historyState = "已关闭"
-	}
-	boot.line("历史记录", historyState)
+	boot.step("监听端口", "port", cfg.Port, "dual_stack", true)
+	boot.step("发现组播", "group", discovery.Group, "port", discovery.Port)
+	boot.step("历史记录", "enabled", !*noHistory)
 
 	// 落盘放在最后一步：前面任何一步失败都不会留下半个配置。
 	if changed {
 		if err := config.Save(dir, cfg); err != nil {
 			return fmt.Errorf("保存配置: %w", err)
 		}
+		boot.step("配置已保存", "path", config.Path(dir))
 	}
 
 	boot.pause()
-	boot.note("正在启动发现层与消息服务…")
+	slog.Info("正在启动发现层与消息服务")
 
 	setLogLevel(*debug)
 
@@ -138,15 +144,6 @@ func ensureIdentity(dir string) (*identity.Identity, bool, error) {
 		return nil, false, fmt.Errorf("加载或生成身份: %w", err)
 	}
 	return id, !existed, nil
-}
-
-// identityDesc 描述身份的状态，例如「Ed25519 · 已加载 b86e57ab」。
-func identityDesc(id *identity.Identity, created bool) string {
-	state := "已加载"
-	if created {
-		state = "新建"
-	}
-	return "Ed25519 · " + state + " " + identity.ShortID(id.ID())
 }
 
 // askName 问一次展示名。

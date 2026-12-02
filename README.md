@@ -50,28 +50,27 @@ go build -o ghostnet .
 ghostnet start
 ```
 
-第一次启动会把整个引导过程逐行打在命令行上（在进入全屏界面之前）：
+第一次启动会把整个引导过程记在命令行上（在进入全屏界面之前，一条一条地出）：
 
 ```
-  ◆ GHostNet · 局域网端到端加密聊天
-
-  › 构建信息 · 1fbd42d · windows/amd64
-  › 身份密钥 · Ed25519 · 新建 c5f9d7cf
-  › 加密套件 · X25519 · AES-256-GCM
-  › 配置目录 · C:\Users\you\AppData\Roaming\ghostnet
-  › 配置文件 · 未找到，将创建
-  › 显示名称 · 未设置
+time=… level=INFO msg="启动 GHostNet" platform=windows/amd64 commit=1fbd42d
+time=… level=INFO msg=配置目录 path=C:\Users\you\AppData\Roaming\ghostnet
+time=… level=INFO msg=身份密钥 algo=Ed25519 state=新建 id=c5f9d7cf
+time=… level=INFO msg=加密套件 kex=X25519 aead=AES-256-GCM sig=Ed25519
+time=… level=INFO msg=配置文件 path=…\config.json state=未找到，将创建
+time=… level=INFO msg=显示名称 state=未设置
 请输入用户名（直接回车使用 "alice-pc"）: alice-pc
-  › 显示名称 · alice-pc
-  › 监听端口 · 9000（IPv4 + IPv6）
-  › 发现组播 · 239.255.42.42:9999
-  › 历史记录 · 已启用
-  正在启动发现层与消息服务…
+time=… level=INFO msg=显示名称 name=alice-pc
+time=… level=INFO msg=监听端口 port=9000 dual_stack=true
+time=… level=INFO msg=发现组播 group=239.255.42.42 port=9999
+time=… level=INFO msg=历史记录 enabled=true
+time=… level=INFO msg=配置已保存 path=…\config.json
+time=… level=INFO msg=正在启动发现层与消息服务
 ```
 
 之后再启动就只走一遍同样的检查、不再问名字。`--no-history`、`--debug`、`--headless` 仍然可用，`--name` 的含义是「改名并写回配置」。
 
-> 只有在终端里运行时才会有逐行的节奏；管道、服务和脚本里内容照打但一口气打完。
+> 格式和运行期其它日志完全一致，只是**一条一条地出**，每条之间停约 110ms，这样才看得清启动都做了什么。只有在终端里运行时才有这个节奏；管道、服务和脚本里内容照打但一口气打完。
 >
 > 端口是固定值，不需要也不允许在命令行指定——正常使用中你不需要知道它的存在。要改就改 `config.json`。
 
