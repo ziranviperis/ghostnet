@@ -62,8 +62,8 @@ func TestBodySeparatorSpansFullHeight(t *testing.T) {
 	m := testModel(100, 24, samplePeer(idA, "alpha"))
 	lines := strings.Split(m.View(), "\n")
 
-	// 第 0 行是顶栏，正文从第 1 行开始。
-	for i := 1; i <= m.bodyHeight(); i++ {
+	// 顶栏占了 headerRows 行，正文从它下面一行开始。
+	for i := headerRows; i < headerRows+m.bodyHeight(); i++ {
 		if i >= len(lines) {
 			break
 		}

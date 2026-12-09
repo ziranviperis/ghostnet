@@ -44,7 +44,15 @@ var (
 
 // 布局常量。
 const (
-	reservedLines = 3  // 头部 + 输入 + 状态栏
+	// headerRows 是顶栏高度（行）。
+	//
+	// 终端的一个格子就是一行，没有半个，所以偶数行**没法真正垂直居中**：文字占
+	// 一行，剩下那一行只能整行给上边或下边。这里按「上面留一半、余下的留给下面」
+	// 分配：2 行时文字在第一行、下面空一行；改成 3 就正好上下各空一行。
+	headerRows = 2
+
+	// reservedLines 是顶栏、输入行、状态栏一共占掉的行数。
+	reservedLines = headerRows + 2
 	minPeerPane   = 20 // 左栏在窄终端下的下限
 	peerPaneMax   = 32 // 左栏在宽终端下的上限
 )
@@ -90,7 +98,7 @@ func (m Model) View() string {
 	if m.width <= 0 || m.height <= 0 {
 		return "初始化中…"
 	}
-	if m.height < 6 {
+	if m.height <= reservedLines+4 {
 		return styleDim.Render(fit("终端太小，请放大窗口", m.width))
 	}
 
@@ -143,7 +151,22 @@ func (m Model) chatPaneWidth() int {
 }
 
 // renderHeader 渲染顶栏：品牌、服务状态、当前节点与端口。
+//
+// 顶栏高 headerRows 行，整块都用顶栏底色铺满，所以它看起来是一条粗色带而不是一行
+// 字。文字放在哪一行由 headerRows 决定：见该常量的注释，偶数行做不到真正居中，只能
+// 尽量往上放。
 func (m Model) renderHeader() string {
+	rows := make([]string, headerRows)
+	blank := styleBar.Render(strings.Repeat(" ", m.width))
+	for i := range rows {
+		rows[i] = blank
+	}
+	rows[(headerRows-1)/2] = m.headerLine()
+	return strings.Join(rows, "\n")
+}
+
+// headerLine 渲染顶栏里那一行字。
+func (m Model) headerLine() string {
 	left := " ◆ GHOSTNET "
 	pill := " CONNECTED "
 	// 只显示名字。端口是实现细节，正常使用不需要看到它——需要的时候去看日志。
