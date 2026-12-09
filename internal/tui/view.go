@@ -203,8 +203,10 @@ func (m Model) renderPeers(h, w int) string {
 	}
 
 	// 标题已经写了节点数，这里再说一遍是废话。改成说明排序依据：列表凭什么这样
-	// 排，用户得能一眼看出来。
-	lines = append(lines, styleFaint.Render(fit(" 按最近说话时间排序", w)))
+	// 排，用户得能一眼看出来。一个节点都没有时无话可说，留空。
+	if len(m.nodes) > 0 {
+		lines = append(lines, styleFaint.Render(fit(" 按最近说话时间排序", w)))
+	}
 
 	if len(lines) > h {
 		lines = lines[:h]
@@ -388,11 +390,17 @@ func (m Model) renderChat(h, w int) string {
 	}
 
 	if len(body) == 0 {
-		// 空会话：提示放在垂直中部，避免贴着底部像一条刚收到的消息。
-		hint := " 还没有消息，按 Enter 发送第一条"
+		// 一个节点都还没发现时右栏留空。以前这里写着"等待发现局域网内的其他节点"，
+		// 但那句话既不能操作、也不会消失——左栏的"正在发现…"已经说明了同一件事，
+		// 一大片空白反而更安静。
 		if !ok {
-			hint = " 等待发现局域网内的其他节点"
+			for len(lines) < h {
+				lines = append(lines, stylePanel.Render(strings.Repeat(" ", w)))
+			}
+			return strings.Join(lines, "\n")
 		}
+
+		// 空会话：提示放在垂直中部，避免贴着底部像一条刚收到的消息。
 		pad := (contentH - 1) / 2
 		if pad < 0 {
 			pad = 0
@@ -400,7 +408,7 @@ func (m Model) renderChat(h, w int) string {
 		for i := 0; i < pad; i++ {
 			lines = append(lines, stylePanel.Render(strings.Repeat(" ", w)))
 		}
-		lines = append(lines, styleFaint.Render(fit(hint, w)))
+		lines = append(lines, styleFaint.Render(fit(" 还没有消息，按 Enter 发送第一条", w)))
 	} else {
 		// 消息沉底：空白全部补在上方，最新一条永远贴着输入条。
 		pad := contentH - len(body)
