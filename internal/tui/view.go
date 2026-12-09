@@ -168,8 +168,9 @@ func (m Model) renderPeers(h, w int) string {
 		styleRule.Render(strings.Repeat("─", w)),
 	}
 
-	// 每张卡片两行；底部留一行给 "N nodes discovered"。
-	slotH := h - 3
+	// 每张卡片两行。底栏那句"按最近说话时间排序"已经删掉：谁在上谁在下，看一眼
+	// 就知道是按时间排的，专门写一行只是占地方。省下来的行还给卡片。
+	slotH := h - 2
 	if slotH < 2 {
 		slotH = 2
 	}
@@ -198,21 +199,11 @@ func (m Model) renderPeers(h, w int) string {
 		}
 	}
 
-	for len(lines) < h-1 {
-		lines = append(lines, stylePanel.Render(strings.Repeat(" ", w)))
-	}
-
-	// 标题已经写了节点数，这里再说一遍是废话。改成说明排序依据：列表凭什么这样
-	// 排，用户得能一眼看出来。一个节点都没有时无话可说，留空。
-	if len(m.nodes) > 0 {
-		lines = append(lines, styleFaint.Render(fit(" 按最近说话时间排序", w)))
-	}
-
 	if len(lines) > h {
 		lines = lines[:h]
 	}
 	for len(lines) < h {
-		lines = append(lines, strings.Repeat(" ", w))
+		lines = append(lines, stylePanel.Render(strings.Repeat(" ", w)))
 	}
 	return strings.Join(lines, "\n")
 }
@@ -267,15 +258,18 @@ func (m Model) renderNodeCard(n node, selected bool, w int) []string {
 	probeAged := probed && !st.pending && time.Since(st.at) >= probeFresh
 	switch {
 	case n.unread > 0:
-		right = unreadLabel(n.unread) + " "
+		right = unreadLabel(n.unread)
 		rightStyle = base.Foreground(colPurple).Bold(true)
 	case probeAged && st.at.After(n.peer.LastSpoke):
 		// 问过也是一次交流，而且它比"上次聊天"更近，更能说明现在的情况。
-		right = relTime(time.Since(st.at)) + "前问过 "
+		right = relTime(time.Since(st.at)) + "前问过"
 	case !n.peer.LastSpoke.IsZero():
-		right = relTime(time.Since(n.peer.LastSpoke)) + "前说过话 "
+		// 只写"多久以前"。这一栏就是列表的排序依据，一个时间足够了——
+		// "3m前说过话"在 20 列宽的栏里会被截成"3m前说…"，为了说清一件众所周知的
+		// 事而把时间和 ID 一起挤掉，不划算。
+		right = relTime(time.Since(n.peer.LastSpoke)) + "前"
 	default:
-		right = "从未交流过 "
+		right = "从未"
 	}
 	right = truncate(right, room2)
 
@@ -324,10 +318,7 @@ func (m Model) probeStatus(n node) (string, lipgloss.Color) {
 
 // unreadLabel 返回未读条数的文案。
 func unreadLabel(n int) string {
-	if n == 1 {
-		return "1 new message"
-	}
-	return fmt.Sprintf("%d new messages", n)
+	return fmt.Sprintf("%d 条未读", n)
 }
 
 // verticalRule 生成一条高度为 h 的竖线。
@@ -346,8 +337,10 @@ func verticalRule(h int) string {
 func (m Model) renderChat(h, w int) string {
 	cur, ok := m.selected()
 
+	// 没有选中节点时标题留空：左栏的 NODES · 00 和"正在发现…"已经把这件事说了
+	// 一遍，右栏再说一句"没有选中节点"只是重复。
 	titleStyle := styleDim
-	title := " 没有选中节点"
+	title := ""
 	right := ""
 	if ok {
 		title = " " + nodeName(cur)
@@ -389,27 +382,10 @@ func (m Model) renderChat(h, w int) string {
 		body = m.chatBody(cur.peer.ID, w, contentH)
 	}
 
-	if len(body) == 0 {
-		// 一个节点都还没发现时右栏留空。以前这里写着"等待发现局域网内的其他节点"，
-		// 但那句话既不能操作、也不会消失——左栏的"正在发现…"已经说明了同一件事，
-		// 一大片空白反而更安静。
-		if !ok {
-			for len(lines) < h {
-				lines = append(lines, stylePanel.Render(strings.Repeat(" ", w)))
-			}
-			return strings.Join(lines, "\n")
-		}
-
-		// 空会话：提示放在垂直中部，避免贴着底部像一条刚收到的消息。
-		pad := (contentH - 1) / 2
-		if pad < 0 {
-			pad = 0
-		}
-		for i := 0; i < pad; i++ {
-			lines = append(lines, stylePanel.Render(strings.Repeat(" ", w)))
-		}
-		lines = append(lines, styleFaint.Render(fit(" 还没有消息，按 Enter 发送第一条", w)))
-	} else {
+	// 空会话什么都不写。以前这里有一句"还没有消息，按 Enter 发送第一条"：空的东西
+	// 一眼就能看出是空的，而"回车发送"是约定俗成——同一屏上再说一遍只是噪音。
+	// 一个节点都还没发现时也是这样，右栏干脆留白。
+	if len(body) > 0 {
 		// 消息沉底：空白全部补在上方，最新一条永远贴着输入条。
 		pad := contentH - len(body)
 		if pad < 0 {
@@ -595,11 +571,18 @@ func (m Model) renderInput() string {
 	return left + stylePanel.Render(text)
 }
 
-// renderStatus 渲染底栏：左侧固定提示，右侧最近一次操作结果。
+// renderStatus 渲染底栏：左侧的按键提示，右侧最近一次操作结果。
+//
+// 提示只留 Tab 一个。回车发送、上下选、翻页、Ctrl+C 退出都是约定俗成，写在这里
+// 只是把用户已经知道的东西再念一遍。Tab 是例外：焦点不在左栏时上下键根本到不了
+// 节点列表，没有人告诉你就永远发现不了——这是唯一必须写出来的一个键。
 func (m Model) renderStatus() string {
-	hints := " ENTER Send · TAB Switch · ↑↓ Navigate · PGUP/PGDN Scroll · CTRL+C Exit "
+	hints := " TAB 切换输入框 / 节点列表 "
 	if lipgloss.Width(hints) > m.width {
-		hints = " TAB Switch · CTRL+C Exit "
+		hints = " TAB 切换 "
+	}
+	if lipgloss.Width(hints) > m.width {
+		hints = ""
 	}
 
 	left := styleFaint.Render(hints)

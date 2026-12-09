@@ -98,7 +98,7 @@ func TestViewFillsExactlyTheTerminal(t *testing.T) {
 	}
 }
 
-// TestViewShowsNodesAndStatus 验证节点进了列表，选中标记与"从未交流过"都在。
+// TestViewShowsNodesAndStatus 验证节点进了列表，选中标记与"从未"都在。
 func TestViewShowsNodesAndStatus(t *testing.T) {
 	m := testModel(100, 30,
 		samplePeer(idA, "alpha"),
@@ -106,7 +106,7 @@ func TestViewShowsNodesAndStatus(t *testing.T) {
 	)
 
 	out := m.View()
-	for _, want := range []string{"GHOSTNET", "CONNECTED", "NODES", "alpha", "beta", "从未交流过", "▌"} {
+	for _, want := range []string{"GHOSTNET", "CONNECTED", "NODES", "alpha", "beta", "从未", "▌"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("View() 里找不到 %q", want)
 		}
@@ -340,8 +340,8 @@ func TestManualPeerCardClaimsNothing(t *testing.T) {
 			t.Errorf("界面不该出现 %q", bad)
 		}
 	}
-	// 没问过、也没说过话，卡片上就只有这个名字和一句"从未交流过"。
-	if !strings.Contains(view, "从未交流过") {
-		t.Error("没说过话的节点应当被明说成「从未交流过」")
+	// 没问过、也没说过话，卡片上就只有这个名字和一个"从未"。
+	if !strings.Contains(view, "从未") {
+		t.Error("没说过话的节点应当被标成「从未」")
 	}
 }
