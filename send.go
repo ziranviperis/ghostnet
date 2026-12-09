@@ -68,34 +68,36 @@ func newSender(me *identity.Identity, local secure.Profile) *sender {
 //
 // 身份由握手证明，而不是由报文自称：to.ID 来自发现层那条自洽的记录，握手会验证
 // 对端确实持有对应私钥；对不上就整条投递失败。
-func (s *sender) Send(to peer.Peer, body string) (peer.Reach, error) {
+func (s *sender) Send(to peer.Peer, body string) (peer.Reach, peer.Failure, error) {
 	all := to.Candidates()
 	if len(all) == 0 {
-		return peer.Reach{}, errors.New("这个节点没有可用地址")
+		return peer.Reach{}, peer.FailureUnreachable, errors.New("这个节点没有可用地址")
 	}
 
 	ready, _ := s.plan(all, time.Now())
 	if len(ready) == 0 {
-		return peer.Reach{}, fmt.Errorf("这个节点的 %d 个地址都刚刚失败过，稍后再试", len(all))
+		return peer.Reach{}, peer.FailureCooldown,
+			fmt.Errorf("这个节点的 %d 个地址都刚刚失败过，稍后再试", len(all))
 	}
 
 	// 预算按候选数摊分：三个地址各等 3 秒就是 9 秒，用户看到的是"转圈然后失败"。
 	timeout := attemptTimeout(len(ready))
 
 	var firstErr error
+	var firstKind peer.Failure
 	for _, ep := range ready {
-		reach, err := s.deliver(ep, to.ID, body, timeout)
+		reach, kind, err := s.deliver(ep, to.ID, body, timeout)
 		if err == nil {
 			s.recordSuccess(ep.Key())
-			return reach, nil
+			return reach, peer.FailureNone, nil
 		}
 		s.recordFailure(ep.Key())
 		if firstErr == nil {
-			// 保留第一个候选的错误：它是首选地址，对用户最有解释力。
-			firstErr = err
+			// 保留第一个候选的失败原因：它是首选地址，对用户最有解释力。
+			firstErr, firstKind = err, kind
 		}
 	}
-	return peer.Reach{}, firstErr
+	return peer.Reach{}, firstKind, firstErr
 }
 
 // plan 决定这一轮试哪些地址，以及按什么顺序试。
@@ -171,34 +173,97 @@ func (s *sender) recordSuccess(key string) {
 //
 // timeout 只约束 TCP 连接；握手阶段用的是 secure 自己的时限。所以在"连得上但
 // 不说话"这种病态情况下，单次尝试的上界是两者之和，而不是 timeout。
-func (s *sender) deliver(ep peer.Endpoint, expectID, body string, timeout time.Duration) (peer.Reach, error) {
-	conn, err := transport.Dial(ep.Endpoint, timeout)
+func (s *sender) deliver(ep peer.Endpoint, expectID, body string, timeout time.Duration) (peer.Reach, peer.Failure, error) {
+	sc, kind, err := s.establish(ep, expectID, timeout)
 	if err != nil {
-		return peer.Reach{}, fmt.Errorf("连不上 %s（%v）", ep, err)
-	}
-	defer conn.Close()
-
-	// expectID 为空时表示接受对端身份（手动连接的情形）；非空则要求完全匹配。
-	sc, err := secure.Dial(conn, s.me, expectID, s.local)
-	if err != nil {
-		return peer.Reach{}, fmt.Errorf("与 %s 认证失败（%v）", ep, err)
+		return peer.Reach{}, kind, err
 	}
 	defer sc.Close()
 
 	// 握手结束时清掉了它自己的 deadline，写这条消息得自己再设一个。
-	if err := conn.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
-		return peer.Reach{}, fmt.Errorf("设置写超时: %w", err)
+	if err := sc.SetWriteDeadline(time.Now().Add(writeTimeout)); err != nil {
+		return peer.Reach{}, peer.FailureUnreachable, fmt.Errorf("设置写超时: %w", err)
 	}
 
 	if err := sc.WriteMessage(uint8(protocol.TypeChat), []byte(body)); err != nil {
-		return peer.Reach{}, err
+		return peer.Reach{}, peer.FailureUnreachable, err
 	}
 
 	// 出站方向的实际地址就是这条候选：多地址时会退到后面几个，界面得知道真正用的是哪个。
 	return peer.Reach{
 		Actual:   ep.Endpoint,
 		Declared: endpointsFromProfile(sc.PeerProfile()),
-	}, nil
+	}, peer.FailureNone, nil
+}
+
+// establish 拨号并完成握手，返回一条已认证的连接。
+//
+// 失败归类在这里定：认出「对面证明不了自己」和「对面没应答」的区别。前者是安全
+// 事件，后者只是没人，两者在界面上必须长得不一样。
+func (s *sender) establish(ep peer.Endpoint, expectID string, timeout time.Duration) (*secure.Conn, peer.Failure, error) {
+	conn, err := transport.Dial(ep.Endpoint, timeout)
+	if err != nil {
+		return nil, peer.FailureUnreachable, fmt.Errorf("连不上 %s（%v）", ep, err)
+	}
+
+	// expectID 为空时表示接受对端身份（手动连接的情形）；非空则要求完全匹配。
+	sc, err := secure.Dial(conn, s.me, expectID, s.local)
+	if err != nil {
+		conn.Close()
+		if isAuthFailure(err) {
+			return nil, peer.FailureAuth, fmt.Errorf("与 %s 认证失败（%v）", ep, err)
+		}
+		return nil, peer.FailureUnreachable, fmt.Errorf("与 %s 握手失败（%v）", ep, err)
+	}
+	return sc, peer.FailureNone, nil
+}
+
+// Probe 询问一个节点还在不在：拨号、握手、立刻断开，不写任何消息。
+//
+// 它走的是与投递完全相同的路径——同样的地址选择、同样的身份校验、同一份失败冷却
+// 记录。这一点很重要：一次成功的询问因此确实证明了"现在发消息能送到"，而不是某种
+// 更弱的连通性。和 Send 唯一的区别是握手之后不写帧。
+//
+// 一次询问最多试完所有候选地址，失败不做重试：问的人（界面）自己有节流。
+func (s *sender) Probe(to peer.Peer) error {
+	all := to.Candidates()
+	if len(all) == 0 {
+		return errors.New("这个节点没有可用地址")
+	}
+
+	ready, _ := s.plan(all, time.Now())
+	if len(ready) == 0 {
+		return fmt.Errorf("这个节点的 %d 个地址都刚刚失败过", len(all))
+	}
+	timeout := attemptTimeout(len(ready))
+
+	var firstErr error
+	for _, ep := range ready {
+		sc, _, err := s.establish(ep, to.ID, timeout)
+		if err != nil {
+			s.recordFailure(ep.Key())
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		sc.Close()
+		s.recordSuccess(ep.Key())
+		return nil
+	}
+	return firstErr
+}
+
+// isAuthFailure 判断一个握手错误是不是「对面身份可疑」这一类。
+//
+// 这几类只有一个共同点：数据都到齐了、也解开了，只是签名或身份对不上。它们和超时、
+// 连接被重置有本质区别——后者什么都可能没发生过，前者意味着对面确实在那儿说话。
+func isAuthFailure(err error) bool {
+	return errors.Is(err, secure.ErrSignature) ||
+		errors.Is(err, secure.ErrIdentityMismatch) ||
+		errors.Is(err, secure.ErrUnexpectedPeer) ||
+		errors.Is(err, secure.ErrVersionMismatch) ||
+		errors.Is(err, secure.ErrBadStep)
 }
 
 // attemptTimeout 把拨号预算摊到 n 个候选上。

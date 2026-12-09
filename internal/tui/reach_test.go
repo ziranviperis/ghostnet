@@ -45,8 +45,8 @@ func TestChatShowsSessionAddressInbound(t *testing.T) {
 // "这次到底走了哪个地址"的地方。
 func TestSentStatusShowsAddress(t *testing.T) {
 	m := testModel(100, 30, samplePeer(idA, "alpha"))
-	m.deps.Send = func(peer.Peer, string) (peer.Reach, error) {
-		return peer.Reach{Actual: ep("10.0.0.1:9000")}, nil
+	m.deps.Send = func(peer.Peer, string) (peer.Reach, peer.Failure, error) {
+		return peer.Reach{Actual: ep("10.0.0.1:9000")}, peer.FailureNone, nil
 	}
 
 	m.input.SetValue("hi")

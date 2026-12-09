@@ -47,7 +47,10 @@ func TestConnectCommandGoesThroughInjectedFunc(t *testing.T) {
 	}
 
 	// 结果回投之后：新节点出现在列表里并被选中，状态栏给出确认。
-	next, _ := m.Update(msg)
+	probed := false
+	m.deps.Probe = func(peer.Peer) error { probed = true; return nil }
+
+	next, cmd := m.Update(msg)
 	m = next.(Model)
 
 	if m.status != "已连接 beta" {
@@ -56,9 +59,17 @@ func TestConnectCommandGoesThroughInjectedFunc(t *testing.T) {
 	if cur, ok := m.selected(); !ok || cur.peer.ID != idB {
 		t.Errorf("选中项没有切到新连上的节点")
 	}
-	// 没有广播过，所以它应当是离线状态——不能因为"登记过"就显示成在线。
-	if cur, _ := m.selected(); cur.online {
-		t.Error("只手动登记过、没有广播的节点不该显示为在线")
+	// 只手动登记过、还没说过话：它在列表里，但"最近说过话"必须是空的。
+	// 连接成功不等于聊过天，把连接时刻写成说活时间会让排在它前面的节点莫名下沉。
+	if cur, _ := m.selected(); !cur.peer.LastSpoke.IsZero() {
+		t.Error("一次手动连接不该被记成说过话")
+	}
+	// 连接成功本身就是"对面确实在那儿"，顺手问一句让卡片上的词有依据。
+	if cmd != nil {
+		cmd()
+	}
+	if !probed {
+		t.Error("连接成功后应当顺手询问一次")
 	}
 }
 
@@ -114,9 +125,9 @@ func TestUnknownCommand(t *testing.T) {
 	m := testModel(100, 30, samplePeer(idA, "alpha"))
 
 	sent := false
-	m.deps.Send = func(peer.Peer, string) (peer.Reach, error) {
+	m.deps.Send = func(peer.Peer, string) (peer.Reach, peer.Failure, error) {
 		sent = true
-		return peer.Reach{}, nil
+		return peer.Reach{}, peer.FailureNone, nil
 	}
 
 	m.input.SetValue("/whatever")

@@ -84,18 +84,24 @@ func runService(ctx context.Context, cfg serviceConfig) error {
 	}
 	local := localProfile(cfg.name, cfg.port, ifaces, v6)
 
-	// 出站消息在成功之后记一笔。包在 sender 外面而不是散在各前端，两个前端就都
-	// 覆盖到了。
-	baseSend := newSender(cfg.id, local).Send
-	sendFn := baseSend
-	if hist != nil {
-		sendFn = func(to peer.Peer, body string) (peer.Reach, error) {
-			reach, err := baseSend(to, body)
-			if err == nil {
+	// 出站消息成功之后记两笔：最后一次说话时间，以及（若启用）聊天记录。
+	// 包在 sender 外面而不是散在各前端，两个前端就都覆盖到了。
+	//
+	// 询问必须用同一个 sender，而不是另造一个：地址选择、身份校验、失败冷却都和
+	// 真投递共用一份状态，所以"问通了"确实意味着"现在发得出去"；分成两个实例的
+	// 话，刚被询问判死的地址还会被下一条消息重新撞一遍。
+	out := newSender(cfg.id, local)
+	baseSend := out.Send
+	baseProbe := out.Probe
+	sendFn := func(to peer.Peer, body string) (peer.Reach, peer.Failure, error) {
+		reach, kind, err := baseSend(to, body)
+		if err == nil {
+			store.MarkSpoke(to.ID, time.Now())
+			if hist != nil {
 				hist.appendOutbound(to.ID, body)
 			}
-			return reach, err
 		}
+		return reach, kind, err
 	}
 
 	// 手动连接成功后立刻把节点表落盘，否则要等到进程退出才生效。
@@ -138,12 +144,15 @@ func runService(ctx context.Context, cfg serviceConfig) error {
 	if !headless {
 		uiDone = startTUI(ctx, cancel, cfg, store, inbox, uiDeps{
 			send:    sendFn,
+			probe:   baseProbe,
 			connect: connectFn,
 			history: historyLoader(hist),
 		})
 	}
 
 	srv.onMsg = func(r peer.Reach, m protocol.Message) {
+		// 收到即算「说过话」：这条消息真的到了，比任何探测都硬。
+		store.MarkSpoke(m.From, time.Now())
 		if hist != nil {
 			hist.appendInbound(m.From, m.Body)
 		}
@@ -225,7 +234,8 @@ const inboxSize = 64
 //
 // 打包传递是因为它们会一起增长：发送、手动连接、读历史，将来还会有档案与已验证状态。
 type uiDeps struct {
-	send    func(peer.Peer, string) (peer.Reach, error)
+	send    func(peer.Peer, string) (peer.Reach, peer.Failure, error)
+	probe   func(peer.Peer) error
 	connect func(string) (peer.Peer, error)
 	history func(string) []tui.HistoryEntry // nil 表示不读历史
 }
@@ -243,16 +253,16 @@ func startTUI(ctx context.Context, cancel context.CancelFunc, cfg serviceConfig,
 	restore := redirectLogsToConfigFile()
 
 	model := tui.New(tui.Deps{
-		SelfID:        cfg.id.ID(),
-		SelfName:      cfg.name,
-		Port:          cfg.port,
-		Store:         store,
-		Inbox:         inbox,
-		Quit:          cancel,
-		OnlineTimeout: beacon.DefaultTimeout,
-		Send:          ui.send,
-		Connect:       ui.connect,
-		History:       ui.history,
+		SelfID:   cfg.id.ID(),
+		SelfName: cfg.name,
+		Port:     cfg.port,
+		Store:    store,
+		Inbox:    inbox,
+		Quit:     cancel,
+		Send:     ui.send,
+		Probe:    ui.probe,
+		Connect:  ui.connect,
+		History:  ui.history,
 	})
 	prog := tea.NewProgram(model, tea.WithAltScreen())
 

@@ -20,9 +20,9 @@ func TestSendGoesThroughInjectedFunc(t *testing.T) {
 
 	var gotTo peer.Peer
 	var gotBody string
-	m.deps.Send = func(to peer.Peer, body string) (peer.Reach, error) {
+	m.deps.Send = func(to peer.Peer, body string) (peer.Reach, peer.Failure, error) {
 		gotTo, gotBody = to, body
-		return peer.Reach{}, nil
+		return peer.Reach{}, peer.FailureNone, nil
 	}
 
 	m.input.SetValue("你好")
@@ -60,11 +60,12 @@ func TestSendGoesThroughInjectedFunc(t *testing.T) {
 }
 
 // TestSendFailureBecomesStatusLine 验证发送失败不是静默的：状态栏报错，
-// 会话里留下一行失败标记。
+// 会话里留下一行失败标记，没发出去的正文回到输入框。
 func TestSendFailureBecomesStatusLine(t *testing.T) {
 	m := testModel(100, 30, samplePeer(idA, "alpha"))
-	m.deps.Send = func(peer.Peer, string) (peer.Reach, error) {
-		return peer.Reach{}, errors.New("连不上 172.16.181.165:9101（connection refused）")
+	m.deps.Send = func(peer.Peer, string) (peer.Reach, peer.Failure, error) {
+		return peer.Reach{}, peer.FailureUnreachable,
+			errors.New("连不上 172.16.181.165:9101（connection refused）")
 	}
 
 	m.input.SetValue("hi")
@@ -85,7 +86,54 @@ func TestSendFailureBecomesStatusLine(t *testing.T) {
 	}
 	entries := m.chat[idA]
 	if len(entries) != 1 || !entries[0].failure {
-		t.Errorf("会话里应当留下一条失败标记：%+v", entries)
+		t.Fatalf("会话里应当留下一条失败标记：%+v", entries)
+	}
+	if entries[0].failureKind != peer.FailureUnreachable {
+		t.Errorf("失败归类是 %v，期望 unreachable", entries[0].failureKind)
+	}
+	// 原文必须留着：失败的是"这一句没送出去"，不是"刚才没写过东西"。
+	if entries[0].body != "hi" {
+		t.Errorf("失败行里的正文是 %q，期望原文 hi", entries[0].body)
+	}
+	// 正文回到输入框，用户不用重打一遍。
+	if got := m.input.Value(); got != "hi" {
+		t.Errorf("输入框是 %q，期望正文被放回去", got)
+	}
+	if !m.fail[idA] {
+		t.Error("列表上应当把这个节点标成发送失败")
+	}
+}
+
+// TestSendSuccessClearsFailureMark 验证失败标记会被下一次成功撤掉。
+func TestSendSuccessClearsFailureMark(t *testing.T) {
+	m := testModel(100, 30, samplePeer(idA, "alpha"))
+
+	fail := true
+	m.deps.Send = func(peer.Peer, string) (peer.Reach, peer.Failure, error) {
+		if fail {
+			return peer.Reach{}, peer.FailureUnreachable, errors.New("连不上")
+		}
+		return peer.Reach{}, peer.FailureNone, nil
+	}
+
+	m.input.SetValue("hi")
+	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	next, _ := m.Update(cmd())
+	m = next.(Model)
+	if !m.fail[idA] {
+		t.Fatal("第一次失败应当留下标记")
+	}
+
+	fail = false
+	m.input.SetValue("hi again")
+	updated, cmd = m.Update(tea.KeyMsg{Type: tea.KeyEnter})
+	m = updated.(Model)
+	next, _ = m.Update(cmd())
+	m = next.(Model)
+
+	if m.fail[idA] {
+		t.Error("发送成功之后标记应当被撤掉")
 	}
 }
 
@@ -119,22 +167,19 @@ func TestSendWithoutInjectedFuncFailsSafely(t *testing.T) {
 
 // TestSendReachesManualPeer 钉住手动连接的节点发得出去。
 //
-// 在线判据只看组播广播（peer.Peer.Online），手动地址永远不会让它变绿；早先发送前
-// 只挡一道「不在线」，于是 /connect 的路整个被堵死——而手动连接恰恰是组播失效时
-// 唯一的通路，等于把兜底方案废掉了。
+// 手动地址是组播失效时唯一的通路，而"它有没有在广播"这件事对这条通路毫无意义。
+// 早先发送前挡过一道「不在线」，把 /connect 连上的对端整个堵死，等于把兜底方案
+// 废掉了；现在发送前不做任何本地判断，能不能送到由拨号结果说了算。
 func TestSendReachesManualPeer(t *testing.T) {
 	m := manualModel(idA, "bob", "172.16.181.28:9000")
 	if len(m.nodes) != 1 {
 		t.Fatalf("节点数 = %d，期望 1", len(m.nodes))
 	}
-	if m.nodes[0].online {
-		t.Fatal("手动登记不该被判为在线（判据只看广播）")
-	}
 
 	var gotTo peer.Peer
-	m.deps.Send = func(to peer.Peer, body string) (peer.Reach, error) {
+	m.deps.Send = func(to peer.Peer, body string) (peer.Reach, peer.Failure, error) {
 		gotTo = to
-		return peer.Reach{}, nil
+		return peer.Reach{}, peer.FailureNone, nil
 	}
 
 	m.input.SetValue("你好")
@@ -153,30 +198,34 @@ func TestSendReachesManualPeer(t *testing.T) {
 	}
 }
 
-// TestSendStillBlocksPeerThatWentSilent 验证「听过、后来静默」的节点仍然被立刻挡回。
+// TestSendAttemptsPeerThatWentSilent 验证「听过、后来静默」的节点仍然会被拨一次。
 //
-// 给手动地址破例，不代表广播来源的也要放行：那种节点是真走了，拨过去只会白等三秒，
-// 不如马上说清楚。
-func TestSendStillBlocksPeerThatWentSilent(t *testing.T) {
+// 界面不再自己判断谁能连上：那种判断要么靠广播（组播坏了就全错），要么靠上一次
+// 的经验（对端刚恢复时正好错）。拨一次三秒钟就能得到真答案，失败了还有红色的
+// 失败标记把话说清楚，比事先猜一个"它不在了"更诚实。
+func TestSendAttemptsPeerThatWentSilent(t *testing.T) {
 	p := samplePeer(idA, "alpha")
 	p.Endpoints[0].LastSeen = time.Now().Add(-time.Minute) // 静默一分钟，早过了 10 秒超时
 	m := testModel(100, 30, p)
 
 	sent := false
-	m.deps.Send = func(peer.Peer, string) (peer.Reach, error) {
+	m.deps.Send = func(peer.Peer, string) (peer.Reach, peer.Failure, error) {
 		sent = true
-		return peer.Reach{}, nil
+		return peer.Reach{}, peer.FailureUnreachable, errors.New("连不上")
 	}
 
 	m.input.SetValue("你好")
 	updated, cmd := m.Update(tea.KeyMsg{Type: tea.KeyEnter})
 	m = updated.(Model)
 
-	if cmd != nil || sent {
-		t.Error("静默的广播节点不该被拨号")
+	if cmd == nil {
+		t.Fatalf("静默的节点也应当拨一次，状态栏却是 %q", m.status)
 	}
-	if !strings.Contains(m.status, "不在线") {
-		t.Errorf("状态栏是 %q，应当提示不在线", m.status)
+	if _, ok := cmd().(sentMsg); !ok {
+		t.Fatal("tea.Cmd 返回的不是 sentMsg")
+	}
+	if !sent {
+		t.Error("注入的 Send 没有被调用")
 	}
 }
 

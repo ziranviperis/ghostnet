@@ -139,6 +139,13 @@ func (c *Conn) RemoteAddr() net.Addr { return c.conn.RemoteAddr() }
 // Close 关闭底层连接。
 func (c *Conn) Close() error { return c.conn.Close() }
 
+// SetWriteDeadline 设置底层连接的写超时。
+//
+// 握手成功时会清掉自己设的 deadline（见 handshake.go），所以握手之后写第一条帧
+// 之前必须重新设一个。暴露在这里而不是要求调用方留着底层 conn：会话一旦建立，
+// 上层就不该再持有那条连接——能绕过加密层直接读写它是一个不必要的口子。
+func (c *Conn) SetWriteDeadline(t time.Time) error { return c.conn.SetWriteDeadline(t) }
+
 // WriteMessage 加密一条消息并写出。
 //
 // typ 作为附加认证数据参与计算，因此帧头既不能被搬移也不能被改写：把一条 chat

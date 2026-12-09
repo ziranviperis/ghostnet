@@ -8,6 +8,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/ziranviperis/ghostnet/internal/identity"
+	"github.com/ziranviperis/ghostnet/internal/peer"
 )
 
 // 配色：深底 + 克制的紫。大面积着色只允许出现在顶栏一处，其余靠文字层级
@@ -162,15 +163,8 @@ func (m Model) renderHeader() string {
 
 // renderPeers 渲染左栏：标题、分隔线、节点卡片、底部的发现数量。
 func (m Model) renderPeers(h, w int) string {
-	onlineCount := 0
-	for _, n := range m.nodes {
-		if n.online {
-			onlineCount++
-		}
-	}
-
 	lines := []string{
-		styleTitle.Render(fit(fmt.Sprintf(" NODES · %02d", onlineCount), w)),
+		styleTitle.Render(fit(fmt.Sprintf(" NODES · %02d", len(m.nodes)), w)),
 		styleRule.Render(strings.Repeat("─", w)),
 	}
 
@@ -208,11 +202,9 @@ func (m Model) renderPeers(h, w int) string {
 		lines = append(lines, stylePanel.Render(strings.Repeat(" ", w)))
 	}
 
-	word := "nodes"
-	if len(m.nodes) == 1 {
-		word = "node"
-	}
-	lines = append(lines, styleFaint.Render(fit(fmt.Sprintf(" %d %s discovered", len(m.nodes), word), w)))
+	// 标题已经写了节点数，这里再说一遍是废话。改成说明排序依据：列表凭什么这样
+	// 排，用户得能一眼看出来。
+	lines = append(lines, styleFaint.Render(fit(" 按最近说话时间排序", w)))
 
 	if len(lines) > h {
 		lines = lines[:h]
@@ -223,7 +215,7 @@ func (m Model) renderPeers(h, w int) string {
 	return strings.Join(lines, "\n")
 }
 
-// renderNodeCard 渲染一张节点卡片（两行）：名字与在线状态，短 ID 与未读提示。
+// renderNodeCard 渲染一张节点卡片（两行）：名字与询问状态，短 ID 与最近说话的时间。
 func (m Model) renderNodeCard(n node, selected bool, w int) []string {
 	base := stylePanel
 	if selected {
@@ -236,14 +228,20 @@ func (m Model) renderNodeCard(n node, selected bool, w int) []string {
 	}
 
 	nameStyle := base.Foreground(colText)
-	if !n.online {
-		nameStyle = base.Foreground(colDim)
+
+	statusText, statusColor := m.probeStatus(n)
+
+	name := nodeName(n)
+	room := w - lipgloss.Width(statusText) - 5
+	if m.fail[n.peer.ID] {
+		// 发送失败之后一直标到这个节点下次说上话为止。放在名字前面是因为它
+		// 需要被看见，而右上角那个词说的是另一件事。
+		name = "! " + name
+		nameStyle = base.Foreground(colRed)
+		room -= 2
 	}
-
-	statusText, statusColor := nodeStatus(n)
-
-	row1 := marker + truncate(nodeName(n), w-len(statusText)-5)
-	gap1 := w - lipgloss.Width(row1) - len(statusText) - 1
+	row1 := marker + truncate(name, room)
+	gap1 := w - lipgloss.Width(row1) - lipgloss.Width(statusText) - 1
 	if gap1 < 1 {
 		gap1 = 1
 	}
@@ -252,17 +250,32 @@ func (m Model) renderNodeCard(n node, selected bool, w int) []string {
 		base.Foreground(statusColor).Bold(true).Render(statusText) +
 		base.Render(" ")
 
-	// 第二行：左边短 ID，右边放"未读条数"或"最近活跃"。未读更可操作，优先显示。
+	// 第二行：左边短 ID，右边放"未读条数"或"最近一次有来有回是多久以前"。
+	// 未读更可操作，优先显示。
 	left := "   " + identity.ShortID(n.peer.ID)
+	room2 := w - lipgloss.Width(left) - 1
+	if room2 < 0 {
+		room2 = 0
+	}
 
 	var right string
 	rightStyle := base.Foreground(colFaint)
-	if n.unread > 0 {
+	st, probed := m.probes[n.peer.ID]
+	// 一分钟内的询问已经写在右上角了，再在第二行重复一次"刚刚问过"是噪音。
+	probeAged := probed && !st.pending && time.Since(st.at) >= probeFresh
+	switch {
+	case n.unread > 0:
 		right = unreadLabel(n.unread) + " "
 		rightStyle = base.Foreground(colPurple).Bold(true)
-	} else {
-		right = relTime(time.Since(n.peer.LastSeen())) + " "
+	case probeAged && st.at.After(n.peer.LastSpoke):
+		// 问过也是一次交流，而且它比"上次聊天"更近，更能说明现在的情况。
+		right = relTime(time.Since(st.at)) + "前问过 "
+	case !n.peer.LastSpoke.IsZero():
+		right = relTime(time.Since(n.peer.LastSpoke)) + "前说过话 "
+	default:
+		right = "从未交流过 "
 	}
+	right = truncate(right, room2)
 
 	gap2 := w - lipgloss.Width(left) - lipgloss.Width(right)
 	var line2 string
@@ -277,20 +290,33 @@ func (m Model) renderNodeCard(n node, selected bool, w int) []string {
 	return []string{line1, line2}
 }
 
-// nodeStatus 返回卡片右上角那个词与它的颜色。
+// probeStatus 返回卡片右上角那个结论与它的颜色。
 //
-// 三态是必须的。手动登记的地址永不自动过期，所以它既不是「在线」的证据（对方可能
-// 早关机了），也不该算「离线」——我们只是没听到广播。用两个词表达三种情况，界面
-// 就只能撒谎，而撒谎的代价很具体：/connect 连上之后卡片写着 OFFLINE，用户以为连
-// 失败了。
-func nodeStatus(n node) (string, lipgloss.Color) {
+// 这里的每个词都对应一次真的拨号，而不是从广播里推导出来的猜测——所以没有
+// "在线"这个词可用，也不需要它：问通了就是问通了，问空了就是问空了。
+//
+// 值得注意的是结论会过期。一次成功的询问只能证明那一刻通路是好的，所以超过
+// probeFresh 之后一律退成灰色：字还是那个字，但它已经不再是一个现在时的断言。
+// 具体多久以前问的写在第二行，那里本来就只放"最近一次交流"的时间。
+func (m Model) probeStatus(n node) (string, lipgloss.Color) {
+	st, ok := m.probes[n.peer.ID]
 	switch {
-	case n.online:
-		return "ONLINE", colGreen
-	case n.peer.HasManual():
-		return "MANUAL", colLavender
+	case !ok || st.at.IsZero():
+		return "", colFaint
+	case st.pending:
+		return "询问中", colDim
+	}
+
+	fresh := time.Since(st.at) < probeFresh
+	switch {
+	case st.ok && fresh:
+		return "可达", colGreen
+	case st.ok:
+		return "可达", colFaint
+	case fresh:
+		return "无回应", colRed
 	default:
-		return "OFFLINE", colFaint
+		return "无回应", colFaint
 	}
 }
 
@@ -324,15 +350,10 @@ func (m Model) renderChat(h, w int) string {
 	if ok {
 		title = " " + nodeName(cur)
 		titleStyle = lipgloss.NewStyle().Foreground(colText).Bold(true)
-		switch {
-		case m.chatTop >= 0:
+		// 会话栏只说一件事：你在翻历史。对方现在问不问得通，是左栏那张卡片上的
+		// 信息；写在这里就成了第二个"状态"，两处不同步的时候没人知道该信哪个。
+		if m.chatTop >= 0 {
 			right = "HISTORY "
-		case cur.online:
-			right = "SESSION ACTIVE "
-		case cur.peer.HasManual():
-			right = "MANUAL ADDRESS "
-		default:
-			right = "OFFLINE "
 		}
 	}
 
@@ -463,9 +484,10 @@ func entryLines(e chatEntry, sender string, prev time.Time, w int, first bool) [
 	}
 
 	stamp := e.at.Format("15:04:05")
+	// 发送失败的那一行也是"我"写的：它是我按下的回车，只是没送出去。
 	label := "YOU"
 	labelStyle := stylePanel.Foreground(colPurple).Bold(true)
-	if !e.self {
+	if !e.self && !e.failure {
 		label = strings.ToUpper(sender)
 		labelStyle = stylePanel.Foreground(colLavender).Bold(true)
 	}
@@ -491,15 +513,60 @@ func entryLines(e chatEntry, sender string, prev time.Time, w int, first bool) [
 	out = append(out, vline{segs: segs})
 
 	if e.failure {
-		for _, part := range wrap(e.body, w-2) {
-			out = append(out, vline{text: " " + part, style: stylePanel.Foreground(colRed)})
-		}
-		return out
+		return append(out, failureLines(e, w)...)
 	}
 
 	for _, raw := range strings.Split(e.body, "\n") {
 		for _, part := range wrap(raw, w-2) {
 			out = append(out, vline{text: " " + part, style: stylePanel.Foreground(colText)})
+		}
+	}
+	return out
+}
+
+// failureLines 渲染一条没送出去的消息：原文照旧显示，前面加一个 ! 标记。
+//
+// 原文必须留着。它就是这个操作的结果，把它换成一句"发送失败"等于让用户重新想
+// 一遍刚才写了什么；而一件事失败了，最先要保留的恰恰是那件事本身。
+//
+// 颜色只有两种：认证类失败是红的——它意味着对面可能根本不是你以为的那个人，
+// 这是安全问题，不该和"暂时连不上"共用一个灰度。连不上和冷却都是灰的：它们
+// 都会自己好。
+func failureLines(e chatEntry, w int) []vline {
+	color := colFaint
+	serious := e.failureKind == peer.FailureAuth
+	if serious {
+		color = colRed
+	}
+
+	var out []vline
+	for _, raw := range strings.Split(e.body, "\n") {
+		for _, part := range wrap(raw, w-4) {
+			out = append(out, vline{segs: []seg{
+				{text: " ! ", style: stylePanel.Foreground(color).Bold(true)},
+				{text: part, style: stylePanel.Foreground(color)},
+			}})
+		}
+	}
+
+	// 第二段：为什么没送出去。灰色那一类一句话就够；认证失败要多说一句，
+	// 因为用户唯一该做的事就是别再往那儿发。
+	reason := "没送出去"
+	if brief := failureBrief(e.failureKind, nil); brief != "原因未知" {
+		reason += " · " + brief
+	}
+	notes := []string{reason}
+	if serious {
+		notes = append(notes, "对面出示的密钥与它的 PeerID 不符，正文没有发出")
+	}
+	for _, note := range notes {
+		for _, part := range wrap(note, w-3) {
+			out = append(out, vline{text: "   " + part, style: stylePanel.Foreground(color)})
+		}
+	}
+	if serious && e.errText != "" {
+		for _, part := range wrap(e.errText, w-3) {
+			out = append(out, vline{text: "   " + part, style: stylePanel.Foreground(colFaint)})
 		}
 	}
 	return out

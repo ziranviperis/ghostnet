@@ -124,15 +124,17 @@ func TestChatPathRejectsBadID(t *testing.T) {
 	}
 }
 
-// TestSaveAndLoadPeers 验证只落地手动地址，读回来仍是手动来源且不在线。
+// TestSaveAndLoadPeers 验证只落地手动地址，读回来仍是手动来源、也还在"说过话"。
 func TestSaveAndLoadPeers(t *testing.T) {
 	d := testDir(t)
 	now := time.Now()
+	spoke := now.Add(-time.Hour)
 
 	peers := []peer.Peer{
 		{
-			ID:   idA,
-			Name: "alpha",
+			ID:        idA,
+			Name:      "alpha",
+			LastSpoke: spoke,
 			Endpoints: []peer.Endpoint{
 				{Endpoint: transport.Endpoint{Network: transport.NetworkTCP, Addr: "10.0.0.1:9000"}, Source: peer.SourceManual, LastSeen: now},
 				{Endpoint: transport.Endpoint{Network: transport.NetworkTCP, Addr: "10.0.0.2:9000"}, Source: peer.SourceAnnounce, LastSeen: now},
@@ -170,8 +172,9 @@ func TestSaveAndLoadPeers(t *testing.T) {
 	if got[0].Endpoints[0].Source != peer.SourceManual {
 		t.Errorf("来源是 %v，期望 manual", got[0].Endpoints[0].Source)
 	}
-	if got[0].Online(now, time.Hour) {
-		t.Error("恢复出来的节点不该被判为在线")
+	// 落盘精度只到秒：这个字段用来排序和显示"N 分钟前"，秒以下的差别没有意义。
+	if !got[0].LastSpoke.Equal(spoke.Truncate(time.Second)) {
+		t.Errorf("LastSpoke = %v，期望 %v", got[0].LastSpoke, spoke.Truncate(time.Second))
 	}
 }
 

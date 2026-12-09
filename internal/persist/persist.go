@@ -213,6 +213,12 @@ type peerRec struct {
 	ID        string  `json:"id"`
 	Name      string  `json:"name"`
 	Endpoints []epRec `json:"endpoints"`
+
+	// LastSpoke 是最后一次成功收发的 Unix 秒。
+	//
+	// 列表按它排序，所以必须落盘：否则每次重启，所有联系人的顺序都会重排一次，
+	// 用户昨天置顶的对话今天跑到最底下。
+	LastSpoke int64 `json:"last_spoke,omitempty"`
 }
 
 type epRec struct {
@@ -228,6 +234,9 @@ func (d Dir) SavePeers(peers []peer.Peer) error {
 	recs := make([]peerRec, 0, len(peers))
 	for _, p := range peers {
 		rec := peerRec{ID: p.ID, Name: p.Name}
+		if !p.LastSpoke.IsZero() {
+			rec.LastSpoke = p.LastSpoke.Unix()
+		}
 		for _, ep := range p.Endpoints {
 			if ep.Source != peer.SourceManual {
 				continue
@@ -287,6 +296,9 @@ func (d Dir) LoadPeers() ([]peer.Peer, error) {
 			continue // 文件被改坏时跳过，不让它污染节点表
 		}
 		p := peer.Peer{ID: rec.ID, Name: rec.Name}
+		if rec.LastSpoke > 0 {
+			p.LastSpoke = time.Unix(rec.LastSpoke, 0)
+		}
 		for _, ep := range rec.Endpoints {
 			p.Endpoints = append(p.Endpoints, peer.Endpoint{
 				Endpoint: transport.Endpoint{Network: ep.Network, Addr: ep.Addr},

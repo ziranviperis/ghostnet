@@ -328,32 +328,35 @@ func TestConcurrentAccess(t *testing.T) {
 	}
 }
 
-// TestOnlineOnlyCountsAnnounceAddresses 验证在线判据只认广播来源。
+// TestMarkSpokeRecordsLastSpoke 验证"说过话"这个事实被记下来，而且只能往新里走。
 //
-// 手动地址永不于过期，如果拿「在表里」当在线，手动添加的节点会永远显示在线。
-func TestOnlineOnlyCountsAnnounceAddresses(t *testing.T) {
-	now := time.Now()
-	const timeout = 10 * time.Second
+// 这是界面唯一的排序依据：它只在一条消息真的送到或者真的收到时才更新，所以"最近
+// 说过话"永远对应一次真实的通信，而不是某种推导出来的状态。
+func TestMarkSpokeRecordsLastSpoke(t *testing.T) {
+	s := NewStore()
+	at := time.Now()
+	s.Observe(Observation{ID: "a", Name: "甲", Addr: ep("10.0.0.1:9000"), At: at})
 
-	manual := Endpoint{Endpoint: ep("10.0.0.1:9000"), Source: SourceManual, LastSeen: now}
-	if (Peer{ID: "a", Endpoints: []Endpoint{manual}}).Online(now, timeout) {
-		t.Error("只有手动地址的节点不该被判为在线")
+	if got := onlyPeer(t, s).LastSpoke; !got.IsZero() {
+		t.Errorf("还没说过话时 LastSpoke = %v，期望零值", got)
 	}
 
-	fresh := Endpoint{Endpoint: ep("10.0.0.1:9000"), Source: SourceAnnounce, LastSeen: now}
-	if !(Peer{ID: "a", Endpoints: []Endpoint{fresh}}).Online(now, timeout) {
-		t.Error("刚广播过的节点应当在线")
+	spoken := at.Add(time.Second)
+	s.MarkSpoke("a", spoken)
+	if got := onlyPeer(t, s).LastSpoke; !got.Equal(spoken) {
+		t.Errorf("LastSpoke = %v，期望 %v", got, spoken)
 	}
 
-	stale := Endpoint{Endpoint: ep("10.0.0.1:9000"), Source: SourceAnnounce, LastSeen: now.Add(-time.Minute)}
-	if (Peer{ID: "a", Endpoints: []Endpoint{stale}}).Online(now, timeout) {
-		t.Error("广播已经过期的节点不该被判为在线")
+	// 更早的时刻不能把记录往回拨：并发的慢消息不该让列表跳回过去。
+	s.MarkSpoke("a", at)
+	if got := onlyPeer(t, s).LastSpoke; !got.Equal(spoken) {
+		t.Errorf("回拨之后 LastSpoke = %v，期望仍是 %v", got, spoken)
 	}
 
-	// 手动 + 过期广播：仍然离线。
-	mixed := Peer{ID: "a", Endpoints: []Endpoint{manual, stale}}
-	if mixed.Online(now, timeout) {
-		t.Error("手动地址不能把过期的广播地址撑成在线")
+	// 表里没有的节点不该被凭空造出来。
+	s.MarkSpoke("nonexistent", spoken)
+	if got := len(s.Snapshot()); got != 1 {
+		t.Errorf("表里有 %d 个节点，期望 1 个", got)
 	}
 }
 

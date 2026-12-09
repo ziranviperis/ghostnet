@@ -79,7 +79,7 @@ func TestSenderWritesChatFrame(t *testing.T) {
 	}()
 
 	to := peerAt(serverID.ID(), "alpha", ln.Addr().String())
-	if _, err := newSender(clientID, secure.Profile{}).Send(to, "hello 世界"); err != nil {
+	if _, _, err := newSender(clientID, secure.Profile{}).Send(to, "hello 世界"); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 
@@ -123,9 +123,12 @@ func TestSenderRejectsWrongPeerIdentity(t *testing.T) {
 	}()
 
 	to := peerAt(expectedID.ID(), "alpha", ln.Addr().String())
-	_, err = newSender(clientID, secure.Profile{}).Send(to, "hi")
+	_, kind, err := newSender(clientID, secure.Profile{}).Send(to, "hi")
 	if err == nil {
 		t.Fatal("对端身份不符时投递应当失败")
+	}
+	if kind != peer.FailureAuth {
+		t.Errorf("失败归类是 %v，期望 %v", kind, peer.FailureAuth)
 	}
 	if !strings.Contains(err.Error(), "认证失败") {
 		t.Errorf("错误应当说明是认证失败，实际：%v", err)
@@ -147,7 +150,7 @@ func TestSenderReportsUnreachable(t *testing.T) {
 		t.Fatalf("close: %v", err)
 	}
 
-	_, err = newSender(me, secure.Profile{}).Send(peerAt("peer", "", addr), "hi")
+	_, _, err = newSender(me, secure.Profile{}).Send(peerAt("peer", "", addr), "hi")
 	if err == nil {
 		t.Fatal("往一个没有监听的地址发送应当失败")
 	}
@@ -299,7 +302,7 @@ func TestSendTriesNextAddressWhenFirstIsDead(t *testing.T) {
 	}()
 
 	to := peerWithAddrs(serverID.ID(), deadAddr, live.Addr().String())
-	if _, err := newSender(clientID, secure.Profile{}).Send(to, "second-address-works"); err != nil {
+	if _, _, err := newSender(clientID, secure.Profile{}).Send(to, "second-address-works"); err != nil {
 		t.Fatalf("Send: %v", err)
 	}
 
@@ -320,9 +323,12 @@ func TestSendFailsFastWhenAllAddressesJustFailed(t *testing.T) {
 	to := peerWithAddrs("peer", "10.255.255.1:9000")
 	s.recordFailure(to.Endpoints[0].Key())
 
-	_, err := s.Send(to, "hi")
+	_, kind, err := s.Send(to, "hi")
 	if err == nil {
 		t.Fatal("全部地址都在冷却里时应当失败")
+	}
+	if kind != peer.FailureCooldown {
+		t.Errorf("失败归类是 %v，期望 %v", kind, peer.FailureCooldown)
 	}
 	if !strings.Contains(err.Error(), "刚刚失败过") {
 		t.Errorf("错误应当说明地址在冷却中，实际：%v", err)
@@ -332,7 +338,88 @@ func TestSendFailsFastWhenAllAddressesJustFailed(t *testing.T) {
 // TestSendWithoutAddress 验证没有地址时不 panic，而是给出明确错误。
 func TestSendWithoutAddress(t *testing.T) {
 	s := newSender(testIdentity(t), secure.Profile{})
-	if _, err := s.Send(peer.Peer{ID: "peer"}, "hi"); err == nil {
+	_, kind, err := s.Send(peer.Peer{ID: "peer"}, "hi")
+	if err == nil {
 		t.Fatal("没有地址时发送应当失败")
+	}
+	if kind != peer.FailureUnreachable {
+		t.Errorf("失败归类是 %v，期望 %v", kind, peer.FailureUnreachable)
+	}
+}
+
+// TestProbeHandshakesWithoutSending 验证询问只握手、不写任何帧。
+//
+// 这是"询问"和"发消息"的唯一区别，也是它便宜的原因：对端会看到一条连上又断开的
+// 连接，而不是一条需要被展示、被落盘的消息。如果这里写出去一帧，对端的会话里就会
+// 凭空多出一条空消息。
+func TestProbeHandshakesWithoutSending(t *testing.T) {
+	serverID, clientID := testIdentity(t), testIdentity(t)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	// 服务端握手之后只等着读：读到的必须是"连接结束"，而不是一条消息。
+	readErr := make(chan error, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+
+		sc, err := secure.Accept(conn, serverID, secure.Profile{})
+		if err != nil {
+			readErr <- err
+			return
+		}
+		_, _, err = sc.ReadMessage()
+		readErr <- err
+	}()
+
+	if err := newSender(clientID, secure.Profile{}).Probe(peerAt(serverID.ID(), "alpha", ln.Addr().String())); err != nil {
+		t.Fatalf("Probe: %v", err)
+	}
+
+	select {
+	case err := <-readErr:
+		if err == nil {
+			t.Fatal("询问不该写任何帧，服务端却读到了一条消息")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("服务端一直没结束读取")
+	}
+}
+
+// TestProbeFailureSharesCooldownWithSend 验证询问失败之后紧接着发消息会立刻报冷却。
+//
+// 询问和投递共用同一个 sender 的意义就在这里：刚被确认关着的那扇门不该再被撞一次，
+// 否则用户按下回车要多等三秒才看到和刚才一样的结果。
+func TestProbeFailureSharesCooldownWithSend(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	addr := ln.Addr().String()
+	// 立刻关掉：这个地址上没有人在监听。
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close: %v", err)
+	}
+
+	s := newSender(testIdentity(t), secure.Profile{})
+	to := peerAt("peer", "", addr)
+
+	if err := s.Probe(to); err == nil {
+		t.Fatal("往一个没有监听的地址询问应当失败")
+	}
+
+	_, kind, err := s.Send(to, "hi")
+	if err == nil {
+		t.Fatal("询问刚失败过，发消息也应当失败")
+	}
+	if kind != peer.FailureCooldown {
+		t.Errorf("失败归类是 %v，期望 %v（不该再撞一次同一个地址）", kind, peer.FailureCooldown)
 	}
 }

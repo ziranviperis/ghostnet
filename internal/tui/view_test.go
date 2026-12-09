@@ -98,7 +98,7 @@ func TestViewFillsExactlyTheTerminal(t *testing.T) {
 	}
 }
 
-// TestViewShowsNodesAndStatus 验证节点进了列表，且在线状态与选中标记都出现了。
+// TestViewShowsNodesAndStatus 验证节点进了列表，选中标记与"从未交流过"都在。
 func TestViewShowsNodesAndStatus(t *testing.T) {
 	m := testModel(100, 30,
 		samplePeer(idA, "alpha"),
@@ -106,7 +106,7 @@ func TestViewShowsNodesAndStatus(t *testing.T) {
 	)
 
 	out := m.View()
-	for _, want := range []string{"GHOSTNET", "CONNECTED", "NODES", "alpha", "beta", "ONLINE", "▌"} {
+	for _, want := range []string{"GHOSTNET", "CONNECTED", "NODES", "alpha", "beta", "从未交流过", "▌"} {
 		if !strings.Contains(out, want) {
 			t.Errorf("View() 里找不到 %q", want)
 		}
@@ -130,6 +130,55 @@ func TestViewRendersMessagesWithTimeAndSender(t *testing.T) {
 	}
 	if !strings.Contains(out, ":") {
 		t.Error("时间戳没有渲染出来")
+	}
+}
+
+// TestFailureRowKeepsBodyAndMarksIt 验证没送出去的消息保留原文、打上 ! 标记，
+// 并且给出"为什么"。
+//
+// 原文必须留着：失败的是"这一句没送出去"，不是"刚才没写过东西"。把正文换成一句
+// "发送失败"等于让用户重想一遍。
+func TestFailureRowKeepsBodyAndMarksIt(t *testing.T) {
+	m := testModel(120, 30, samplePeer(idA, "alpha"))
+	m.appendChat(idA, chatEntry{
+		at:          time.Now(),
+		body:        "在吗",
+		failure:     true,
+		failureKind: peer.FailureUnreachable,
+		errText:     "连不上 172.16.181.28:9101（i/o timeout）",
+	})
+
+	out := m.View()
+	for _, want := range []string{"在吗", "!", "连不上"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("输出里应当出现 %q，实际：\n%s", want, out)
+		}
+	}
+	// 连不上这类是灰的、会自己好的，不需要把底层错误也摊在会话里。
+	if strings.Contains(out, "i/o timeout") {
+		t.Error("普通的连不上不该把底层错误也铺进会话")
+	}
+}
+
+// TestAuthFailureExplainsItself 验证认证失败把原因说清楚，并附上原始错误。
+//
+// 这一类不是"暂时连不上"，而是"对面可能根本不是你以为的那个人"。它值得多占两行，
+// 因为用户唯一需要做的事就是别再把消息发过去。
+func TestAuthFailureExplainsItself(t *testing.T) {
+	m := testModel(140, 30, samplePeer(idA, "alpha"))
+	m.appendChat(idA, chatEntry{
+		at:          time.Now(),
+		body:        "在吗",
+		failure:     true,
+		failureKind: peer.FailureAuth,
+		errText:     "与 172.16.181.28:9101 认证失败（签名不符）",
+	})
+
+	out := m.View()
+	for _, want := range []string{"在吗", "身份对不上", "PeerID", "签名不符"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("输出里应当出现 %q，实际：\n%s", want, out)
+		}
 	}
 }
 
@@ -188,11 +237,12 @@ func TestSelectionFollowsPeerID(t *testing.T) {
 	}
 }
 
-// TestOfflinePeerStaysVisible 验证掉线的节点不会直接从列表里消失。
+// TestPeerStaysVisibleAfterItGoesQuiet 验证掉出节点表的节点不会从列表里消失。
 //
-// peer.Store 只存当前在线的节点，掉线即删除。如果界面也照搬，用户会看到
-// 联系人凭空蒸发——所以界面自己记着"见过谁"，把掉线的标成 OFFLINE。
-func TestOfflinePeerStaysVisible(t *testing.T) {
+// peer.Store 只存"最近还在广播"的节点，静默即删除。如果界面也照搬，用户会看到
+// 联系人凭空蒸发——所以界面自己记着"见过谁"，把它们留在列表里，只是没有新的
+// 说话时间可以更新。
+func TestPeerStaysVisibleAfterItGoesQuiet(t *testing.T) {
 	m := testModel(100, 30, samplePeer(idA, "alpha"), samplePeer(idB, "beta"))
 
 	next := peer.NewStore()
@@ -207,13 +257,11 @@ func TestOfflinePeerStaysVisible(t *testing.T) {
 		}
 	}
 	if beta == nil {
-		t.Fatal("beta 从列表里消失了，应当作为离线节点保留")
+		t.Fatal("beta 从列表里消失了，应当被留在列表里")
 	}
-	if beta.online {
-		t.Error("beta 应为离线状态")
-	}
-	if !strings.Contains(m.View(), "OFFLINE") {
-		t.Error("界面上没有显示 OFFLINE")
+	// 界面上不该再出现任何"在线/离线"的说法：只有说过话的时间和询问的结果。
+	if view := m.View(); strings.Contains(view, "OFFLINE") || strings.Contains(view, "ONLINE") {
+		t.Error("界面不该再渲染在线/离线这两个词")
 	}
 }
 
@@ -278,18 +326,22 @@ func manualModel(id, name, addr string) Model {
 	return m
 }
 
-// TestManualPeerCardSaysManual 验证手动登记的节点不被打上 OFFLINE。
+// TestManualPeerCardClaimsNothing 验证手动登记的节点不会被贴上任何莫须有的状态。
 //
-// 这就是三态存在的理由：/connect 明明连上了，卡片却写 OFFLINE，用户只能以为自己
-// 没连上——之前他来问「显示对方不在线」就是这一行字。
-func TestManualPeerCardSaysManual(t *testing.T) {
+// 以前这里写着 OFFLINE，于是 /connect 明明连上了、卡片却说对方不在线，用户只能
+// 以为自己没连上。根子是"在线"这个词本身：我们从来没问过对方，凭什么下这个结论。
+// 现在没问过就什么都不说，问过了才有一句有出处的说明。
+func TestManualPeerCardClaimsNothing(t *testing.T) {
 	m := manualModel(idA, "bob", "172.16.181.28:9000")
 	view := m.View()
 
-	if !strings.Contains(view, "MANUAL") {
-		t.Error("手动登记的节点应当在卡片上标 MANUAL")
+	for _, bad := range []string{"OFFLINE", "ONLINE", "MANUAL"} {
+		if strings.Contains(view, bad) {
+			t.Errorf("界面不该出现 %q", bad)
+		}
 	}
-	if strings.Contains(view, "OFFLINE") {
-		t.Error("手动登记的节点不该被标成 OFFLINE")
+	// 没问过、也没说过话，卡片上就只有这个名字和一句"从未交流过"。
+	if !strings.Contains(view, "从未交流过") {
+		t.Error("没说过话的节点应当被明说成「从未交流过」")
 	}
 }

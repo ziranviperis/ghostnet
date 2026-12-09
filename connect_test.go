@@ -93,10 +93,10 @@ func TestConnectRegistersManualPeer(t *testing.T) {
 		t.Errorf("表里有 %d 个节点，期望 1 个", n)
 	}
 
-	// 对端此刻没有在广播，所以它不在线——尽管它就躺在节点表里。
-	stored := store.Snapshot()[0]
-	if stored.Online(time.Now(), 10*time.Second) {
-		t.Error("只登记过、没广播过的节点不该被判为在线")
+	// 一次握手不是一次对话：LastSpoke 仍然空着，界面因此不会把它排到说过话的
+	// 节点前面。
+	if stored := store.Snapshot()[0]; !stored.LastSpoke.IsZero() {
+		t.Error("只连过手、没说过话的节点不该有 LastSpoke")
 	}
 }
 

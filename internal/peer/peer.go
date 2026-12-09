@@ -42,10 +42,20 @@ type Endpoint struct {
 }
 
 // Peer 是一个已知节点。
+//
+// 这里**没有**「在线」这个字段，也不是漏了。在线是我们推导出来的一个可能撒谎的状态：
+// 它要么过期（说在线其实断了），要么撒谎（说离线其实好好的）。界面只呈现两类原始
+// 事实：最后一次说话是什么时候，以及最后一次询问对方是什么时候、结果如何。用户自己
+// 会读这些，我们再替他判断一遍是多余的。
 type Peer struct {
 	ID        string
 	Name      string
 	Endpoints []Endpoint
+
+	// LastSpoke 是最后一次**成功**收或发消息的时刻。
+	//
+	// 失败不算：一条没送出去的消息不是「说过话」。
+	LastSpoke time.Time
 }
 
 // LastSeen 返回这个节点最近一次在任何地址上被听到的时刻。
@@ -62,25 +72,19 @@ func (p Peer) LastSeen() time.Time {
 	return newest
 }
 
-// Online 判断这个节点最近是否还在广播。
+// SpokeAt 更新最后一次说话的时刻；早于已有记录的时刻被忽略。
 //
-// 只看 announce 来源的地址。手动添加的地址永不于过期，它留在表里只说明用户登记过
-// 这个节点，不说明对端此刻在线——用「是否在表里」当在线判据，会让手动节点永远显示
-// 在线，哪怕对方早就关机。
-func (p Peer) Online(now time.Time, timeout time.Duration) bool {
-	for _, ep := range p.Endpoints {
-		if ep.Source == SourceAnnounce && now.Sub(ep.LastSeen) < timeout {
-			return true
-		}
+// 收和发都调用它，所以它取的是两者的最大值——排序键只该往前走。
+func (p *Peer) SpokeAt(at time.Time) {
+	if at.After(p.LastSpoke) {
+		p.LastSpoke = at
 	}
-	return false
 }
 
 // HasManual 报告这个节点是否挂着用户手动登记的地址。
 //
-// 这类地址不会因为静默而消失，所以它两头都不占：既不是「在线」的证据（对方可能早
-// 关机了），也不该算「离线」（我们只是没听到广播）。三种情况必须由界面分开表达，
-// 两个词说不了三件事。
+// 手动地址不会因为静默而消失，所以它是「用户固定过这个人」的证据，而不是「对方在线」
+// 的证据。它决定这个节点会不会在过期扫描里被删掉，以及启动时要不要主动问一次。
 func (p Peer) HasManual() bool {
 	for _, ep := range p.Endpoints {
 		if ep.Source == SourceManual {
@@ -213,6 +217,22 @@ func (s *Store) AddManual(id, name string, ep transport.Endpoint) {
 		Source:   SourceManual,
 		LastSeen: time.Now(),
 	})
+	s.m[id] = p
+}
+
+// MarkSpoke 记下与某个节点最后一次成功交换消息的时刻。
+//
+// 只该在真正成功之后调用：一条没送出去的消息不是「说过话」。节点不在表里时什么也不
+// 做——聊天记录里有、但节点已被淘汰的情况不值得为它凭空造一条记录出来。
+func (s *Store) MarkSpoke(id string, at time.Time) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	p, ok := s.m[id]
+	if !ok {
+		return
+	}
+	p.SpokeAt(at)
 	s.m[id] = p
 }
 

@@ -41,9 +41,9 @@ func TestDeliverGoesThroughInjectedFunc(t *testing.T) {
 	r := &repl{
 		store: peer.NewStore(),
 		out:   &buf,
-		sendFn: func(to peer.Peer, body string) (peer.Reach, error) {
+		sendFn: func(to peer.Peer, body string) (peer.Reach, peer.Failure, error) {
 			gotTo, gotBody = to, body
-			return peer.Reach{}, nil
+			return peer.Reach{}, peer.FailureNone, nil
 		},
 	}
 
@@ -65,9 +65,11 @@ func TestDeliverGoesThroughInjectedFunc(t *testing.T) {
 func TestDeliverWithoutNameFallsBackToShortID(t *testing.T) {
 	var buf bytes.Buffer
 	r := &repl{
-		store:  peer.NewStore(),
-		out:    &buf,
-		sendFn: func(peer.Peer, string) (peer.Reach, error) { return peer.Reach{}, nil },
+		store: peer.NewStore(),
+		out:   &buf,
+		sendFn: func(peer.Peer, string) (peer.Reach, peer.Failure, error) {
+			return peer.Reach{}, peer.FailureNone, nil
+		},
 	}
 
 	id := "0123456789abcdef0123456789abcdef"
@@ -104,8 +106,8 @@ func TestDeliverShowsUsedAddress(t *testing.T) {
 		store: peer.NewStore(),
 		me:    testIdentity(t),
 		out:   &buf,
-		sendFn: func(peer.Peer, string) (peer.Reach, error) {
-			return peer.Reach{Actual: transport.Endpoint{Network: transport.NetworkTCP, Addr: "10.0.0.1:9000"}}, nil
+		sendFn: func(peer.Peer, string) (peer.Reach, peer.Failure, error) {
+			return peer.Reach{Actual: transport.Endpoint{Network: transport.NetworkTCP, Addr: "10.0.0.1:9000"}}, peer.FailureNone, nil
 		},
 	}
 

@@ -38,9 +38,9 @@ func stdinIsTTY() bool {
 type repl struct {
 	store   *peer.Store
 	me      *identity.Identity
-	quit    func()                                              // 请求整体停止（/quit 用它取消 ctx）
-	sendFn  func(to peer.Peer, body string) (peer.Reach, error) // 拨号并投递，REPL 不碰 net.Dial
-	connect func(addr string) (peer.Peer, error)                // 手动连接，同样不碰 net.Dial
+	quit    func()                                                            // 请求整体停止（/quit 用它取消 ctx）
+	sendFn  func(to peer.Peer, body string) (peer.Reach, peer.Failure, error) // 拨号并投递，REPL 不碰 net.Dial
+	connect func(addr string) (peer.Peer, error)                              // 手动连接，同样不碰 net.Dial
 
 	// out 是唯一的输出目标，nil 表示 os.Stdout。只有测试会设置它，
 	// 用来把输出接走做断言；生产路径保持 nil。
@@ -293,9 +293,13 @@ func (r *repl) deliver(target peer.Peer, text string) {
 		return
 	}
 
-	reach, err := r.sendFn(target, text)
+	reach, kind, err := r.sendFn(target, text)
 	if err != nil {
-		r.printLine(fmt.Sprintf("发送失败：%v", err))
+		msg := "发送失败"
+		if kind != peer.FailureNone {
+			msg += "（" + kind.String() + "）"
+		}
+		r.printLine(fmt.Sprintf("%s：%v", msg, err))
 		return
 	}
 
