@@ -252,7 +252,7 @@ func New(d Deps) Model {
 	}
 
 	ti := textinput.New()
-	ti.Placeholder = "输入消息…"
+	ti.Placeholder = "输入消息"
 	ti.CharLimit = 1024
 	ti.Prompt = ""
 	// 先给一个保守宽度；第一帧 WindowSizeMsg 到达后会按终端宽度重设。
@@ -275,7 +275,7 @@ func New(d Deps) Model {
 		fail:     make(map[string]bool),
 		chatTop:  -1,
 		focus:    focusInput,
-		// 初始不写状态文字：左栏的"正在发现…"和会话区空态已经把这件事说清楚了。
+		// 初始不写状态文字：左栏的"正在发现"和会话区空态已经把这件事说清楚了。
 		// 状态栏留给操作反馈，免得一条永远不会自己消失的提示长驻在那里。
 		status: "",
 	}
@@ -373,7 +373,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		m.appendChat(msg.toID, chatEntry{at: msg.at, self: true, body: msg.body, reach: msg.reach})
 		status := "已发送"
 		if addr := msg.reach.Actual.Addr; addr != "" {
-			status += " · " + addr
+			status += " - " + addr
 		}
 		m.setStatus(status, statusOK)
 		// 立刻刷新一次：LastSpoke 刚刚变了，列表顺序应该跟着变，不必等下一秒的
@@ -543,7 +543,7 @@ func (m Model) send() (tea.Model, tea.Cmd) {
 	at := time.Now()
 	m.input.Reset()
 	m.chatTop = -1 // 发完自动跳到底部
-	m.setStatus("发送中…", statusInfo)
+	m.setStatus("发送中", statusInfo)
 
 	// 拨号与投递都在注入的 Send 里完成，界面不接触 net.Dial；这里只把它塞进
 	// tea.Cmd，让阻塞发生在事件循环之外。先取出函数值，避免闭包拖住整个 Model。
@@ -569,7 +569,7 @@ func (m Model) runCommand(text string) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 		m.input.Reset()
-		m.setStatus("连接中…", statusInfo)
+		m.setStatus("连接中", statusInfo)
 
 		// 拨号同样要离开事件循环，否则界面会卡到连接超时为止。
 		connect := m.deps.Connect

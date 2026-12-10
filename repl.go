@@ -219,7 +219,7 @@ func (r *repl) handleConnect(rest string) {
 		return
 	}
 
-	r.printLine("连接 " + addr + " …")
+	r.printLine("连接 " + addr)
 	p, err := r.connect(addr)
 	if err != nil {
 		r.printLine("连接失败：" + err.Error())

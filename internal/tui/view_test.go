@@ -57,7 +57,7 @@ const (
 // TestBodySeparatorSpansFullHeight 验证左右两栏之间的竖线贯穿整个正文区。
 //
 // lipgloss.JoinHorizontal 对较矮的块是用空行补齐的，所以竖线不会自己长高——
-// 传一行 "│" 进去只会出现在第一行，其余全是空白。
+// 传一行 "|" 进去只会出现在第一行，其余全是空白。
 func TestBodySeparatorSpansFullHeight(t *testing.T) {
 	m := testModel(100, 24, samplePeer(idA, "alpha"))
 	lines := strings.Split(m.View(), "\n")
@@ -67,10 +67,30 @@ func TestBodySeparatorSpansFullHeight(t *testing.T) {
 		if i >= len(lines) {
 			break
 		}
-		if !strings.Contains(lines[i], "│") {
-			t.Errorf("第 %d 行缺少左右分隔线：%q", i, lines[i])
+		// 分隔线在中列。判断它是否贯穿，比"这一行里出现过 |"更严：后者对一行
+		// 只有左栏竖线的情况也会通过。
+		if got := runeAtColumn(lines[i], m.peerPaneWidth()); got != "|" {
+			t.Errorf("第 %d 行的第 %d 列是 %q，期望分隔线 |：%q", i, m.peerPaneWidth(), got, lines[i])
 		}
 	}
+}
+
+// runeAtColumn 返回显示列 col 上的那个字符（按宽度而不是 rune 下标数格子）。
+//
+// 汉字占两列，用下标数会从第一个汉字起就全错位。
+func runeAtColumn(s string, col int) string {
+	cur := 0
+	for _, r := range s {
+		if cur == col {
+			return string(r)
+		}
+		w := lipgloss.Width(string(r))
+		if cur+w > col {
+			return "" // col 落在宽字符的中间
+		}
+		cur += w
+	}
+	return ""
 }
 
 // TestViewFillsExactlyTheTerminal 验证渲染结果的行数与宽度都不越界。
@@ -98,7 +118,43 @@ func TestViewFillsExactlyTheTerminal(t *testing.T) {
 	}
 }
 
-// TestViewShowsNodesAndStatus 验证节点进了列表，选中标记与"从未"都在。
+// ambiguousRunes 是「宽度不确定」的常见字符。
+//
+// 它们在有的终端里占一格、有的占两格（取决于字体和 locale），而本界面每一行都是按
+// lipgloss 算出的宽度补空格铺满的——宽度一错就整行错位。ASCII 和汉字没有这个问题，
+// 所以界面里只许用这两类。
+const ambiguousRunes = "◆◇◈●○◎■□▲△▼▽★☆▁▂▃▄▅▆▇█▌▐░▒▓" +
+	"─━│┃┌┐└┘├┤┬┴┼═║╔╗╚╝╠╣╦╩╬" +
+	"›‹»«·…×÷±°↑↓←→↔↕†‡§¶°"
+
+// TestViewHasNoAmbiguousWidthRunes 验证界面里没有不确定宽度的字符。
+//
+// 这条测试守的是 view.go 顶部那条规矩：看不见屏幕时它是唯一的自动化保障。
+func TestViewHasNoAmbiguousWidthRunes(t *testing.T) {
+	// 尽量把每种元素都画出来：长名字（触发截断）、未读、探测结果、失败的会话。
+	m := testModel(60, 20,
+		samplePeer(idA, strings.Repeat("很长的名字", 8)),
+		samplePeer(idB, "bob"),
+	)
+	m.unread[idB] = 3
+	m.probes[idA] = probeState{at: time.Now(), ok: true}
+	m.probes[idB] = probeState{at: time.Now().Add(-2 * time.Hour)}
+	m.fail[idA] = true
+	m.appendChat(idA, chatEntry{at: time.Now(), fromID: idA, body: "在吗"})
+	m.appendChat(idA, chatEntry{
+		at: time.Now(), body: "没发出去", failure: true,
+		failureKind: peer.FailureAuth, errText: "认证失败",
+	})
+	m.setStatus("发送失败 - 身份对不上", statusErr)
+	m.refresh()
+
+	for _, r := range m.View() {
+		if strings.ContainsRune(ambiguousRunes, r) {
+			t.Errorf("界面里出现了不确定宽度的字符 %q，它会让整行的宽度算错", r)
+		}
+	}
+}
+
 func TestViewShowsNodesAndStatus(t *testing.T) {
 	m := testModel(100, 30,
 		samplePeer(idA, "alpha"),
@@ -106,7 +162,7 @@ func TestViewShowsNodesAndStatus(t *testing.T) {
 	)
 
 	out := m.View()
-	for _, want := range []string{"GHOSTNET", "CONNECTED", "NODES", "alpha", "beta", "从未", "▌"} {
+	for _, want := range []string{"GHOSTNET", "CONNECTED", "NODES", "alpha", "beta", "从未", "> "} {
 		if !strings.Contains(out, want) {
 			t.Errorf("View() 里找不到 %q", want)
 		}

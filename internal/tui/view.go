@@ -13,6 +13,18 @@ import (
 
 // 配色：深底 + 克制的紫。大面积着色只允许出现在顶栏一处，其余靠文字层级
 // 和极细的分隔线做区分。
+//
+// 字形上有一条硬规矩，写在这里是因为它比配色更容易被后来的改动破坏：
+//
+//	界面里只允许出现 ASCII 和东亚宽字符（中文），**不许出现「不确定宽度」的符号**。
+//
+// 原因：这类符号（◆ │ ─ ▌ › · … ↑ ↓ 都是）到底占一格还是两格，取决于终端用什么
+// 字体、以及它的 locale——同一个二进制在不同机器上宽度不一样。而本界面的每一行都是
+// 按 lipgloss 算出来的宽度补空格补到刚好铺满的，宽度一错就整行错位：右边框时有时无、
+// 顶栏右侧的名字对不齐、甚至整行折行把画面挤歪。ASCII 和汉字没有这个问题（一个确定
+// 一格、一个确定两格），所以边框用 | 和 -，选中用 >，省略号用 ..。
+//
+// 想要好看一点的线条，先确认目标终端的实际宽度，再考虑换回来——不要凭字体预览就换。
 var (
 	colText     = lipgloss.Color("#EDEAF7")
 	colDim      = lipgloss.Color("#8B8799")
@@ -98,7 +110,7 @@ func (l vline) render(w int) string {
 // 输出行数必须恰好等于终端高度：多一行会让全屏界面整体滚动，看起来像画面在抖。
 func (m Model) View() string {
 	if m.width <= 0 || m.height <= 0 {
-		return "初始化中…"
+		return "初始化中"
 	}
 	if m.height <= reservedLines+4 {
 		return styleDim.Render(fit("终端太小，请放大窗口", m.width))
@@ -169,7 +181,7 @@ func (m Model) renderHeader() string {
 
 // headerLine 渲染顶栏里那一行字。
 func (m Model) headerLine() string {
-	left := " ◆ GHOSTNET "
+	left := " # GHOSTNET "
 	pill := " CONNECTED "
 	// 只显示名字。端口是实现细节，正常使用不需要看到它——需要的时候去看日志。
 	right := m.deps.SelfName + " "
@@ -177,7 +189,7 @@ func (m Model) headerLine() string {
 	gap := m.width - lipgloss.Width(left) - lipgloss.Width(pill) - lipgloss.Width(right)
 	if gap < 1 {
 		// 窄屏下退化成纯品牌栏，宁可少信息也不要破版。
-		return styleBar.Render(fit(" ◆ GHOSTNET", m.width))
+		return styleBar.Render(fit(" # GHOSTNET", m.width))
 	}
 
 	return styleBar.Render(left) +
@@ -189,8 +201,8 @@ func (m Model) headerLine() string {
 // renderPeers 渲染左栏：标题、分隔线、节点卡片、底部的发现数量。
 func (m Model) renderPeers(h, w int) string {
 	lines := []string{
-		styleTitle.Render(fit(fmt.Sprintf(" NODES · %02d", len(m.nodes)), w)),
-		styleRule.Render(strings.Repeat("─", w)),
+		styleTitle.Render(fit(fmt.Sprintf(" NODES - %02d", len(m.nodes)), w)),
+		styleRule.Render(strings.Repeat("-", w)),
 	}
 
 	// 每张卡片两行。底栏那句"按最近说话时间排序"已经删掉：谁在上谁在下，看一眼
@@ -217,7 +229,7 @@ func (m Model) renderPeers(h, w int) string {
 	}
 
 	if len(m.nodes) == 0 {
-		lines = append(lines, styleFaint.Render(fit("  正在发现…", w)))
+		lines = append(lines, styleFaint.Render(fit("  正在发现", w)))
 	} else {
 		for i := scroll; i < len(m.nodes) && i < scroll+visible; i++ {
 			lines = append(lines, m.renderNodeCard(m.nodes[i], i == m.sel, w)...)
@@ -242,7 +254,7 @@ func (m Model) renderNodeCard(n node, selected bool, w int) []string {
 
 	marker := "   "
 	if selected {
-		marker = " ▌ "
+		marker = " > "
 	}
 
 	nameStyle := base.Foreground(colText)
@@ -290,7 +302,7 @@ func (m Model) renderNodeCard(n node, selected bool, w int) []string {
 		right = relTime(time.Since(st.at)) + "前问过"
 	case !n.peer.LastSpoke.IsZero():
 		// 只写"多久以前"。这一栏就是列表的排序依据，一个时间足够了——
-		// "3m前说过话"在 20 列宽的栏里会被截成"3m前说…"，为了说清一件众所周知的
+		// "3m前说过话"在 20 列宽的栏里会被截成"3m前说.."，为了说清一件众所周知的
 		// 事而把时间和 ID 一起挤掉，不划算。
 		right = relTime(time.Since(n.peer.LastSpoke)) + "前"
 	default:
@@ -349,12 +361,12 @@ func unreadLabel(n int) string {
 // verticalRule 生成一条高度为 h 的竖线。
 //
 // 必须自己把高度铺满：lipgloss.JoinHorizontal 对较矮的块是用空行补齐的，
-// 直接传一行 "│" 会让分隔线只出现在第一行。
+// 直接传一行 "|" 会让分隔线只出现在第一行。
 func verticalRule(h int) string {
 	if h <= 0 {
 		return ""
 	}
-	line := styleRule.Render("│")
+	line := styleRule.Render("|")
 	return strings.Repeat(line+"\n", h-1) + line
 }
 
@@ -362,7 +374,7 @@ func verticalRule(h int) string {
 func (m Model) renderChat(h, w int) string {
 	cur, ok := m.selected()
 
-	// 没有选中节点时标题留空：左栏的 NODES · 00 和"正在发现…"已经把这件事说了
+	// 没有选中节点时标题留空：左栏的 NODES - 00 和"正在发现"已经把这件事说了
 	// 一遍，右栏再说一句"没有选中节点"只是重复。
 	titleStyle := styleDim
 	title := ""
@@ -394,7 +406,7 @@ func (m Model) renderChat(h, w int) string {
 		titleStyle.Render(title) +
 			stylePanel.Render(strings.Repeat(" ", gap)) +
 			styleFaint.Render(right),
-		styleRule.Render(strings.Repeat("─", w)),
+		styleRule.Render(strings.Repeat("-", w)),
 	}
 
 	contentH := h - 2
@@ -489,7 +501,7 @@ func entryLines(e chatEntry, sender string, prev time.Time, w int, first bool) [
 
 	if first || e.at.YearDay() != prev.YearDay() || e.at.Year() != prev.Year() {
 		out = append(out, vline{text: " " + e.at.Format("2006-01-02"), style: stylePanel.Foreground(colFaint)})
-		out = append(out, vline{text: " " + strings.Repeat("─", min(w-2, 24)), style: styleRule})
+		out = append(out, vline{text: " " + strings.Repeat("-", min(w-2, 24)), style: styleRule})
 	}
 
 	stamp := e.at.Format("15:04:05")
@@ -562,7 +574,7 @@ func failureLines(e chatEntry, w int) []vline {
 	// 因为用户唯一该做的事就是别再往那儿发。
 	reason := "没送出去"
 	if brief := failureBrief(e.failureKind, nil); brief != "原因未知" {
-		reason += " · " + brief
+		reason += " - " + brief
 	}
 	notes := []string{reason}
 	if serious {
@@ -588,9 +600,9 @@ func (m Model) renderInput() string {
 		promptColor = colFaint
 	}
 
-	left := stylePanel.Foreground(promptColor).Bold(true).Render(" › ")
+	left := stylePanel.Foreground(promptColor).Bold(true).Render(" > ")
 	text := m.input.View()
-	if d := m.width - lipgloss.Width(" › ") - lipgloss.Width(text); d > 0 {
+	if d := m.width - lipgloss.Width(" > ") - lipgloss.Width(text); d > 0 {
 		text += strings.Repeat(" ", d)
 	}
 	return left + stylePanel.Render(text)
@@ -666,28 +678,35 @@ func fit(s string, w int) string {
 	return s
 }
 
-// truncate 把 s 截到不超过 w 个显示列，超长时以省略号结尾。
+// truncate 把 s 截到不超过 w 个显示列，超长时以两点结尾。
 //
 // 按显示宽度而不是字节数计算：中文占两列，按字节截会把字切坏。
+// 结尾用 ".." 而不是省略号 "…"：后者是不确定宽度的字符，在某些终端里占两列，
+// 会让本就刚好铺满的行多出一格（见文件顶部那条规矩）。
 func truncate(s string, w int) string {
+	const ellipsis = ".."
 	if w <= 0 {
 		return ""
 	}
 	if lipgloss.Width(s) <= w {
 		return s
 	}
+	if w <= len(ellipsis) {
+		// 宽度只够放标记，没有字符可留。
+		return ellipsis[:w]
+	}
 
 	var b strings.Builder
 	cur := 0
 	for _, r := range s {
 		rw := lipgloss.Width(string(r))
-		if cur+rw > w-1 { // 留一列给省略号
+		if cur+rw > w-len(ellipsis) { // 留两列给结尾标记
 			break
 		}
 		b.WriteRune(r)
 		cur += rw
 	}
-	return b.String() + "…"
+	return b.String() + ellipsis
 }
 
 // wrap 按显示宽度把一行折成多行。
